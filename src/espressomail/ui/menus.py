@@ -103,7 +103,7 @@ DEFAULT_MENUS: tuple[MenuCategory, ...] = (
             MenuItem("fuzzy_search", "Fuzzy Search Local Database...", "/"),
             MenuItem("address_book", "Address Book & Contacts...", "B"),
             MenuItem("sieve_filters", "Configure Sieve Filters...", "F"),
-            MenuItem("pgp_manager", "GPG / PGP Keyring & Crypto...", "G"),
+            MenuItem("pgp_manager", "GPG / PGP Keyring & Crypto...", "Ctrl+G"),
             MenuItem("command_palette", "Open Command Palette...", "Ctrl+P"),
         ),
     ),

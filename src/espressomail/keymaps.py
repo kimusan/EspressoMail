@@ -94,7 +94,7 @@ DEFAULT_BINDINGS: dict[str, str] = {
     "U": "unified_inbox",
     "B": "address_book",
     "F": "sieve_filters",
-    "G": "pgp_manager",
+    "ctrl+g": "pgp_manager",
     "A": "account_settings",
     "p": "preferences",
     "P": "preferences",

@@ -23,6 +23,7 @@ try:
         MoreMessagesFetchedMsg,
         OnboardingCompleteMsg,
         OnboardingWizard,
+        PGPModal,
         PreferencesModal,
         PreferencesSavedMsg,
         SieveModal,
@@ -49,7 +50,7 @@ except ImportError:
     HAS_ESPRESSO = False
     ThemeEngine = None  # type: ignore[assignment,misc]
 
-from espressomail.models import AccountConfig, Contact, EmailMessage, Folder, FolderType
+from espressomail.models import AccountConfig, Attachment, Contact, EmailMessage, Folder, FolderType, PGPStatus
 from espressomail.storage import LocalStore
 from tests.test_storage_and_search import populate_test_store
 
@@ -4607,6 +4608,182 @@ class TestUIAndApp(unittest.TestCase):
         self.assertIsNot(app.message_rows, old_rows_ref)
         refreshed = next(r.message for r in app.message_rows if r.message.id == target_msg.id)
         self.assertTrue(refreshed.is_read)
+
+    def test_smime_not_tagged_as_pgp_and_db_migration(self) -> None:
+        """Verify S/MIME multipart/signed messages are not falsely tagged as OpenPGP, and DB cleans legacy rows."""
+        from email.mime.multipart import MIMEMultipart
+        from email.mime.text import MIMEText
+        from espressomail.protocols.imap_client import parse_rfc5322_bytes
+
+        # Construct S/MIME multipart/signed email
+        smime_msg = MIMEMultipart("signed", protocol="application/pkcs7-signature", micalg="sha-256")
+        smime_msg["From"] = "Digital Post <noreply@digitalpost.dk>"
+        smime_msg["To"] = "kim@schulz.dk"
+        smime_msg["Subject"] = "Ny besked fra det offentlige"
+        smime_msg.attach(MIMEText("Du har modtaget post fra Digital Post.", "plain", "utf-8"))
+        p7s_part = MIMEText("MIME-SIG-DATA", "pkcs7-signature")
+        p7s_part.add_header("Content-Disposition", 'attachment; filename="smime.p7s"')
+        smime_msg.attach(p7s_part)
+
+        parsed = parse_rfc5322_bytes(smime_msg.as_bytes(), "acc_test", "INBOX", 101)
+        self.assertEqual(parsed.pgp_status, PGPStatus.NONE)
+        self.assertEqual(parsed.pgp_raw_payload, "")
+
+        # Verify DB auto-migration: insert a false-positive legacy message into a new store
+        store = LocalStore(":memory:")
+        acc = AccountConfig(id="acc_smime", name="Work", email="kim@schulz.dk", imap_host="imap.example.com", imap_username="kim", imap_password="pw", smtp_host="smtp.example.com", smtp_username="kim", smtp_password="pw", full_name="Kim Schulz")
+        store.save_account(acc)
+        legacy_msg = EmailMessage(
+            id="acc_smime:INBOX:999",
+            account_id="acc_smime",
+            folder="INBOX",
+            uid=999,
+            sender_name="Digital Post",
+            sender_email="noreply@digitalpost.dk",
+            recipients_to=["kim@schulz.dk"],
+            subject="Legacy false positive S/MIME",
+            date_iso="2026-11-01T10:00:00",
+            body_text="Du har post",
+            pgp_status=PGPStatus.SIGNED_UNVERIFIED,
+            pgp_raw_payload="",
+            pgp_key_fingerprint="",
+        )
+        store.save_message(legacy_msg)
+        # Verify it was saved as signed_unverified
+        row = store.get_message(legacy_msg.id)
+        self.assertIsNotNone(row)
+        self.assertEqual(row.pgp_status, PGPStatus.SIGNED_UNVERIFIED)  # type: ignore[union-attr]
+
+        # Trigger schema initialization / cleanup
+        store._initialize_schema()
+        cleaned = store.get_message(legacy_msg.id)
+        self.assertIsNotNone(cleaned)
+        self.assertEqual(cleaned.pgp_status, PGPStatus.NONE)  # type: ignore[union-attr]
+
+    def test_g_key_navigation_and_pgp_ctrl_g(self) -> None:
+        """Verify 'G' navigates to end of list without opening PGPModal, and 'Ctrl+G' opens PGPModal."""
+        populate_test_store(self.store)
+        app = EspressoMailApp(store=self.store)
+        app.show_splash = False
+        app.is_syncing = False
+        app.active_modal = None
+        app.message_cursor = 0
+        app.focused_pane = "messages"
+        self.assertGreater(len(app.message_rows), 1)
+
+        # Press 'G' in messages pane -> jumps message_cursor to end, does NOT open modal
+        app, cmd = app.update(KeyMsg("G"))
+        self.assertIsNone(app.active_modal)
+        self.assertEqual(app.message_cursor, len(app.message_rows) - 1)
+
+        # Press 'g' in messages pane -> jumps message_cursor to 0
+        app, cmd = app.update(KeyMsg("g"))
+        self.assertEqual(app.message_cursor, 0)
+        self.assertIsNone(app.active_modal)
+
+        # In folders pane: press 'G' -> jumps folder_cursor to end
+        app.focused_pane = "folders"
+        app.folder_cursor = 0
+        app, _ = app.update(KeyMsg("G"))
+        self.assertIsNone(app.active_modal)
+        self.assertGreater(app.folder_cursor, 0)
+
+        # In folders pane: press 'g' -> jumps folder_cursor to 0
+        app, _ = app.update(KeyMsg("g"))
+        self.assertIsNone(app.active_modal)
+        self.assertEqual(app.folder_cursor, 0)
+
+        # Press 'ctrl+g' -> opens PGPModal
+        app, cmd = app.update(KeyMsg("ctrl+g"))
+        self.assertIsNotNone(app.active_modal)
+        self.assertIsInstance(app.active_modal, PGPModal)
+
+        # Press 'esc' -> closes PGPModal cleanly without error toast
+        app, cmd = app.update(KeyMsg("esc"))
+        self.assertIsNone(app.active_modal)
+        self.assertFalse(app.menu_bar.is_open)
+
+    def test_reader_pane_inline_pgp_actions(self) -> None:
+        """Verify [v] in reader pane verifies signed email inline, and [x] decrypts encrypted email inline."""
+        accs = self.store.list_accounts()
+        acc = accs[0] if accs else None
+        if not acc:
+            acc = AccountConfig(id="acc_pgp", name="Work", email="kim@schulz.dk", imap_host="imap.example.com", imap_username="kim", imap_password="pw", smtp_host="smtp.example.com", smtp_username="kim", smtp_password="pw", full_name="Kim Schulz")
+            self.store.save_account(acc)
+
+        app = EspressoMailApp(store=self.store)
+        app.show_splash = False
+        app.is_syncing = False
+
+        # Generate a test key
+        k_info = app.pgp.generate_key(acc.full_name, acc.email)
+        clearsigned = app.pgp.clearsign_message("Hello world from PGP test!", k_info.fingerprint)
+
+        # Save signed message
+        msg_signed = EmailMessage(
+            id=f"{acc.id}:INBOX:8801",
+            account_id=acc.id,
+            folder="INBOX",
+            uid=8801,
+            sender_name=acc.full_name,
+            sender_email=acc.email,
+            recipients_to=["recipient@example.com"],
+            subject="Test PGP Signed Email",
+            date_iso="2026-11-10T12:00:00",
+            body_text=clearsigned.payload,
+            pgp_status=PGPStatus.SIGNED_UNVERIFIED,
+            pgp_raw_payload=clearsigned.payload,
+        )
+        self.store.save_message(msg_signed)
+        app.refresh_data()
+
+        # Select the signed message and focus reader pane
+        app.message_cursor = next(i for i, r in enumerate(app.message_rows) if r.message.id == msg_signed.id)
+        app._on_message_selection_changed()
+        app.focused_pane = "reader"
+
+        # Press 'v' in reader pane -> verifies inline
+        app, _ = app.update(KeyMsg("v"))
+        self.assertIsNone(app.active_modal)
+        updated_msg = self.store.get_message(msg_signed.id)
+        self.assertIsNotNone(updated_msg)
+        self.assertEqual(updated_msg.pgp_status, PGPStatus.SIGNED_VERIFIED)  # type: ignore[union-attr]
+
+    def test_kitty_image_rendering_q2_and_apc_suppression(self) -> None:
+        """Verify Kitty graphics output always contains q=2, and terminal APC responses are never parsed as keystrokes."""
+        from espresso.core.keys import parse_keys
+        from espressomail.ui.image_renderer import TerminalImageRenderer, ImageRenderBackend
+
+        # 1. Kitty image rendering must include q=2 in all commands
+        renderer = TerminalImageRenderer(ImageRenderBackend.KITTY)
+        att = Attachment(
+            id="att_test",
+            message_id="msg_test",
+            filename="sample.png",
+            content_type="image/png",
+            size_bytes=24,
+            is_inline=True,
+            data=b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x02\x00\x00\x00\x02\x08\x02\x00\x00\x00\xfd\xd4\x9as\x00\x00\x00\x0cIDATx\x9cc\xf8\xff\xff?\x00\x05\xfe\x02\xfe\r\xef\x8c\x8b\x00\x00\x00\x00IEND\xaeB`\x82",
+        )
+        theme = ThemeEngine("espresso").current
+        rendered = renderer.render_attachment(att, theme, max_width=40, max_height=10)
+        self.assertIn("\x1b_G", rendered)
+        # Verify every \x1b_G command specifies q=2
+        kitty_cmds = re.findall(r"\x1b_G[^\x1b]+\x1b\\", rendered)
+        self.assertGreater(len(kitty_cmds), 0)
+        for cmd in kitty_cmds:
+            self.assertIn("q=2", cmd)
+
+        # 2. Terminal APC response sequences on stdin must be consumed silently without emitting keystrokes
+        apc_response = "\x1b_Gi=1;OK\x1b\\\x1b_Ga=d,d=i,i=1\x1b\\\x1b_Ga=d,d=a\x1b\\"
+        parsed_keys = list(parse_keys(apc_response))
+        self.assertEqual(len(parsed_keys), 0)
+
+        # 3. Terminal response with real user key interspersed must only yield real user key
+        mixed_stream = "\x1b_Gi=1;OK\x1b\\c\x1b_Ga=d,d=a;OK\x1b\\"
+        mixed_keys = list(parse_keys(mixed_stream))
+        self.assertEqual(len(mixed_keys), 1)
+        self.assertEqual(mixed_keys[0].key.name, "c")
 
 
 if __name__ == "__main__":

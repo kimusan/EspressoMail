@@ -409,6 +409,18 @@ class TerminalImageRenderer:
             else:
                 used_engine = proto.value
 
+        # Always enforce quiet mode (q=2) on Kitty Graphics commands so terminals never respond on stdin
+        if "\x1b_G" in rendered_art:
+            def _add_q2(match: re.Match) -> str:
+                prefix = match.group(1)
+                ctrl = match.group(2)
+                suffix = match.group(3)
+                if "q=" not in ctrl:
+                    ctrl = f"{ctrl},q=2" if ctrl else "q=2"
+                return f"{prefix}{ctrl}{suffix}"
+
+            rendered_art = re.sub(r"(\x1b_G)([^;\x1b]*)((?:;|\x1b\\))", _add_q2, rendered_art)
+
         dim_str = f" {orig_dims[0]}×{orig_dims[1]}px," if orig_dims else ""
         title = f" 🖼️ {attachment.filename} ({dim_str.strip()} {attachment.human_size}) [{used_engine}] "
         res_box = (

@@ -325,6 +325,17 @@ class LocalStore:
                 "DELETE FROM messages_fts WHERE msg_id NOT IN (SELECT id FROM messages)"
             )
 
+        # Clean up any false-positive OpenPGP tags (e.g. S/MIME messages marked signed_unverified with no PGP payload)
+        cur.execute(
+            """
+            UPDATE messages
+            SET pgp_status = 'none'
+            WHERE pgp_status = 'signed_unverified'
+              AND (pgp_raw_payload IS NULL OR pgp_raw_payload = '')
+              AND (pgp_key_fingerprint IS NULL OR pgp_key_fingerprint = '')
+            """
+        )
+
         self._normalize_existing_folders()
         self._conn.commit()
 

@@ -135,6 +135,53 @@ from espressomail.ui.splash import SplashDoneMsg, SplashScreen
 from espressomail.updater import ReleaseInfo, check_github_release, is_newer_version
 
 
+def _patch_espresso_parser() -> None:
+    """Ensure espresso's parse_keys safely consumes APC, OSC, DCS, and PM terminal responses."""
+    try:
+        import espresso.core.keys as ek
+        import espresso.core.program as ep
+        from typing import Iterator
+
+        orig_parse = ek.parse_keys
+
+        def safe_parse_keys(raw: str) -> Iterator[KeyMsg]:
+            if "\x1b" not in raw:
+                yield from orig_parse(raw)
+                return
+
+            sanitized: list[str] = []
+            i = 0
+            n = len(raw)
+            while i < n:
+                char = raw[i]
+                if char == "\x1b" and i + 1 < n and raw[i + 1] in ("_", "]", "P", "^"):
+                    end = i + 2
+                    while end < n:
+                        if raw[end] == "\x07":
+                            end += 1
+                            break
+                        if raw[end : end + 2] == "\x1b\\":
+                            end += 2
+                            break
+                        end += 1
+                    i = end
+                    continue
+                sanitized.append(char)
+                i += 1
+
+            clean_raw = "".join(sanitized)
+            if clean_raw:
+                yield from orig_parse(clean_raw)
+
+        ek.parse_keys = safe_parse_keys
+        ep.parse_keys = safe_parse_keys
+    except Exception:
+        pass
+
+
+_patch_espresso_parser()
+
+
 @dataclass(frozen=True)
 class RemoteSearchDoneMsg(Msg):
     """Emitted when background remote IMAP search completes."""
@@ -585,7 +632,7 @@ class EspressoMailApp(Model):
             PaletteItem("address_book", "Tools: Local Address Book", "Manage contacts and PGP fingerprints", "B", "Tools"),
             PaletteItem("test_notification", "Tools: Test Desktop Notification", "Send a test desktop notification to verify system daemon", "", "Tools"),
             PaletteItem("sieve_filters", "Tools: ManageSieve Filter Rules", "Configure RFC 5228 Sieve scripts", "F", "Tools"),
-            PaletteItem("pgp_manager", "Security: GPG/PGP Keyring Manager", "Inspect keys, sign, verify, and decrypt", "G", "Security"),
+            PaletteItem("pgp_manager", "Security: GPG/PGP Keyring Manager", "Inspect keys, sign, verify, and decrypt", "Ctrl+G", "Security"),
             PaletteItem("account_settings", "Accounts: Edit Account Settings", "Update password, IMAP/SMTP hosts, ports, and TLS", "A", "Accounts"),
             PaletteItem("preferences", "Settings: General Preferences", "Configure download folder, image renderer, theme, threading", "p", "Settings"),
             PaletteItem("new_account", "Accounts: Add New Account", "Launch onboarding wizard for a new account", "O", "Accounts"),
@@ -1350,6 +1397,7 @@ class EspressoMailApp(Model):
         if self.active_modal is not None:
             if isinstance(msg, ModalClosedMsg):
                 set_language(self.language)
+                self.menu_bar.close()
                 self.menu_bar._compute_bounds()
                 self.active_modal = None
                 if msg.status_note:
@@ -1669,6 +1717,10 @@ class EspressoMailApp(Model):
     def _handle_key(self, msg: KeyMsg) -> tuple[EspressoMailApp, Cmd | None]:
         k = str(msg.key)
 
+        # Ignore any terminal APC/OSC/DCS control sequence remnants (e.g. alt+_, alt+\, alt+])
+        if k in ("alt+_", "alt+\\", "alt+]"):
+            return self, None
+
         # 1. Calendar RSVP shortcuts 1, 2, 3
         if k in ("1", "2", "3") and self.selected_message and self.active_modal is None:
             ev = find_calendar_event(self.selected_message)
@@ -1686,6 +1738,40 @@ class EspressoMailApp(Model):
                         initial_response=resp,
                     )
                     return self, None
+
+        # Reader pane inline PGP actions: [v] verify, [x] decrypt
+        if self.focused_pane == "reader" and self.selected_message and self.active_modal is None:
+            if k == "v" and self.selected_message.pgp_status in (PGPStatus.SIGNED_UNVERIFIED, PGPStatus.SIGNED_INVALID):
+                if self.selected_message.pgp_raw_payload:
+                    res = self.pgp.verify_message(self.selected_message.pgp_raw_payload)
+                    self.selected_message.pgp_status = res.status
+                    self.selected_message.pgp_signer = res.signer
+                    self.selected_message.pgp_key_fingerprint = res.fingerprint
+                    self.store.save_message(self.selected_message)
+                    self.status_message = res.summary
+                    lvl = ToastLevel.SUCCESS if res.ok else ToastLevel.WARNING
+                    self._notify_toast(res.summary, level=lvl)
+                    self._update_reader_viewport(force=True)
+                    return self, None
+                else:
+                    self.status_message = tr("Active message does not contain an OpenPGP signature.")
+                    self._notify_toast(self.status_message, level=ToastLevel.WARNING)
+                    return self, None
+            if k == "x" and self.selected_message.pgp_status == PGPStatus.ENCRYPTED:
+                if self.selected_message.pgp_raw_payload and "BEGIN PGP MESSAGE" in self.selected_message.pgp_raw_payload:
+                    res = self.pgp.decrypt_message(self.selected_message.pgp_raw_payload)
+                    if res.ok:
+                        self.selected_message.body_text = res.payload
+                        self.selected_message.pgp_status = res.status
+                        self.store.save_message(self.selected_message)
+                        self.status_message = res.summary
+                        self._notify_toast(res.summary, level=ToastLevel.SUCCESS)
+                        self._update_reader_viewport(force=True)
+                        return self, None
+                    else:
+                        self.status_message = res.summary
+                        self._notify_toast(res.summary, level=ToastLevel.ERROR)
+                        return self, None
 
         # 2. Configurable keymap resolution
         mapped_action = self.keymap.resolve_key(k, pane=self.focused_pane)
@@ -1747,6 +1833,12 @@ class EspressoMailApp(Model):
             else:
                 node, parent, row = None, None, None
 
+            if k in ("home", "g") and visible:
+                self.folder_cursor = 0
+                return self, None
+            if k in ("end", "G") and visible:
+                self.folder_cursor = len(visible) - 1
+                return self, None
             if k in ("down", "j"):
                 cmd = self._step_folder_cursor(1)
                 return self, cmd

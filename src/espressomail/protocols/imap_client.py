@@ -132,9 +132,11 @@ def parse_rfc5322_bytes(
     pgp_raw_payload = ""
 
     content_type_root = msg.get_content_type().lower()
-    if content_type_root == "multipart/signed":
+    protocol_param = str(msg.get_param("protocol", "") or "").lower()
+    has_pgp_mime = "pgp" in protocol_param or "pgp" in content_type_root
+    if content_type_root == "multipart/signed" and has_pgp_mime:
         pgp_status = PGPStatus.SIGNED_UNVERIFIED
-    elif content_type_root == "multipart/encrypted":
+    elif content_type_root == "multipart/encrypted" and has_pgp_mime:
         pgp_status = PGPStatus.ENCRYPTED
 
     if msg.is_multipart():
@@ -323,6 +325,10 @@ def parse_rfc5322_bytes(
 
     body_text = sanitize_terminal_text("\n".join(body_text_parts).strip(), multiline=True)
     body_html = "\n".join(body_html_parts).strip()
+
+    # For multipart/signed, only keep SIGNED_UNVERIFIED if actual PGP signature payload was extracted
+    if content_type_root == "multipart/signed" and pgp_status == PGPStatus.SIGNED_UNVERIFIED and not pgp_raw_payload:
+        pgp_status = PGPStatus.NONE
 
     # Check inline OpenPGP armor markers
     if "-----BEGIN PGP SIGNED MESSAGE-----" in body_text:

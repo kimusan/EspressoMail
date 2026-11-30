@@ -1629,7 +1629,8 @@ class PGPModal(Model):
         if isinstance(msg, KeyMsg):
             k = str(msg.key)
             if k in ("esc", "q"):
-                return self, lambda: ModalClosedMsg(self.status_note)
+                close_note = self.status_note if self.status_note.startswith("✔") else "Closed PGP manager."
+                return self, lambda: ModalClosedMsg(close_note)
             if k in ("down", "j") and self.keys:
                 self.cursor = (self.cursor + 1) % len(self.keys)
                 return self, None
@@ -2175,7 +2176,7 @@ class HelpModal(Model):
             f"  {k_style.render(_k('toggle_threading', 't'))}      {tr('Toggle Conversation Threading view')}",
             f"  {k_style.render(_k('cycle_image_mode', 'i'))}      {tr('Cycle Image Renderer (Chafa / Sixel / Half-Block)')}",
             f"  {k_style.render(_k('address_book', 'B'))}      {tr('Local Address Book'):<21} {k_style.render(_k('sieve_filters', 'F'))}  {tr('ManageSieve Filters')}",
-            f"  {k_style.render(_k('pgp_manager', 'G'))}      {tr('GPG/PGP Keyring'):<21} {k_style.render('Ctrl+P')} {tr('Command Palette')}",
+            f"  {k_style.render(_k('pgp_manager', 'Ctrl+G'))} {tr('GPG/PGP Keyring'):<21} {k_style.render('Ctrl+P')} {tr('Command Palette')}",
             f"  {k_style.render(_k('quit_app', 'q'))}      {tr('Quit EspressoMail')}",
         ]
         return self.theme.modal_style(modal_w, f"⌨️ {tr('EspressoMail Shortcuts')}{preset_str}").render(
