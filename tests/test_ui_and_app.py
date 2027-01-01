@@ -69,7 +69,8 @@ class TestUIAndApp(unittest.TestCase):
         seen = {engine.current.id}
         for _ in range(len(engine.list_themes())):
             seen.add(engine.next_theme().id)
-        self.assertEqual(len(seen), 12)
+        self.assertEqual(len(seen), 16)
+        self.assertTrue({"blood", "blood_light", "hemo", "hemo_light"}.issubset(seen))
 
     def test_splash_screen_progression(self) -> None:
         theme = ThemeEngine("espresso").current
@@ -2023,8 +2024,11 @@ class TestUIAndApp(unittest.TestCase):
         self.assertIsInstance(closed_msg, ModalClosedMsg)
 
     def test_all_theme_families_have_dark_and_light_modes(self) -> None:
-        """Verify each of the 6 theme families has both a valid Dark and Light variant."""
+        """Verify each theme family has both a valid Dark and Light variant."""
         from espressomail.themes.engine import COLOR_MODES, THEME_FAMILIES, THEMES, ThemeEngine
+
+        self.assertIn("blood", THEME_FAMILIES)
+        self.assertIn("hemo", THEME_FAMILIES)
 
         for family in THEME_FAMILIES:
             # Dark variant
@@ -2039,6 +2043,17 @@ class TestUIAndApp(unittest.TestCase):
             self.assertTrue(light_theme.is_light, f"{light_key} should have is_light=True")
             self.assertTrue(light_theme.bg_primary.startswith("#"))
             self.assertTrue(light_theme.bg_secondary.startswith("#"))
+
+        # Verify faithful Blood and Hemo palette colors from kimusan/blood-theme
+        blood = THEMES["blood"]
+        self.assertEqual(blood.bg_primary, "#0A0A0A")
+        self.assertEqual(blood.accent_primary, "#DC1F3A")
+        self.assertEqual(blood.fg_primary, "#E3E1DD")
+
+        hemo = THEMES["hemo"]
+        self.assertEqual(hemo.bg_primary, "#161127")
+        self.assertEqual(hemo.accent_primary, "#FF8FB1")
+        self.assertEqual(hemo.fg_primary, "#F7E6EE")
 
         # Test ThemeEngine helpers
         engine = ThemeEngine("espresso")
@@ -2058,6 +2073,16 @@ class TestUIAndApp(unittest.TestCase):
         engine.toggle_color_mode()
         self.assertEqual(engine.current.id, "nord")
         self.assertEqual(engine.color_mode, "dark")
+
+        # Switch to Blood & Hemo
+        engine.set_family_and_mode("blood", "dark")
+        self.assertEqual(engine.current.id, "blood")
+        engine.toggle_color_mode()
+        self.assertEqual(engine.current.id, "blood_light")
+        engine.set_family_and_mode("hemo", "dark")
+        self.assertEqual(engine.current.id, "hemo")
+        engine.toggle_color_mode()
+        self.assertEqual(engine.current.id, "hemo_light")
 
     def test_upstream_espresso_1_3_0_beans_integration(self) -> None:
         """Verify integration and availability of upstream Espresso 1.3.0 beans."""

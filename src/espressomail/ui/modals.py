@@ -2405,9 +2405,9 @@ class PreferencesModal(Model):
     """General application settings & preferences dialog for configuring downloads, image renderer, theme, and behavior."""
 
     IMAGE_BACKENDS: tuple[str, ...] = ("auto", "chafa", "half_block", "braille", "sixel", "kitty", "off")
-    THEME_FAMILIES: tuple[str, ...] = ("espresso", "catppuccin", "nord", "gruvbox", "dracula", "solarized")
-    THEMES: tuple[str, ...] = ("espresso", "catppuccin", "nord", "gruvbox", "dracula", "solarized")
-    COLOR_MODES: tuple[str, ...] = ("dark", "light")
+    THEME_FAMILIES: tuple[str, ...] = THEME_FAMILIES
+    THEMES: tuple[str, ...] = THEME_FAMILIES
+    COLOR_MODES: tuple[str, ...] = COLOR_MODES
     FOLDER_COUNT_MODES: tuple[str, ...] = ("unread_only", "unread_and_total")
     FETCH_BATCH_SIZES: tuple[int, ...] = (25, 50, 100, 200)
     AUTO_SYNC_INTERVALS: tuple[int, ...] = (0, 60, 120, 180, 300, 600, 900, 1800, 3600)

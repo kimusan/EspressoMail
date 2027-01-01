@@ -57,7 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         choices=THEME_ORDER,
         default="",
-        help="Initial color theme (espresso, catppuccin, dracula, nord, gruvbox, solarized_light)",
+        help="Initial color theme (espresso, catppuccin, dracula, nord, gruvbox, solarized, blood, hemo)",
     )
     parser.add_argument(
         "--image-backend",
