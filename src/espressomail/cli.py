@@ -83,7 +83,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     app = EspressoMailApp(
         store=store,
-        show_splash=not args.no_splash,
+        show_splash=False if args.no_splash else None,
         initial_theme=args.theme,
     )
     Program(app, alt_screen=True, mouse=True).run()

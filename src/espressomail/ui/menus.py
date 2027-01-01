@@ -57,7 +57,7 @@ DEFAULT_MENUS: tuple[MenuCategory, ...] = (
             MenuItem("sync_folder", "Sync Current Folder", "Ctrl+R"),
             MenuItem("account_settings", "Edit Account Settings...", "A"),
             MenuItem("new_account", "Add New Account...", "O"),
-            MenuItem("preferences", "Preferences & Configuration...", "p"),
+            MenuItem("preferences", "Preferences...", "p"),
             MenuItem("save_attachments", "Download Attachments...", "w"),
             MenuItem("empty_trash", "Empty Trash", "X"),
             MenuItem("quit_app", "Quit EspressoMail", "q"),
@@ -113,7 +113,6 @@ DEFAULT_MENUS: tuple[MenuCategory, ...] = (
         items=(
             MenuItem("show_shortcuts", "Keyboard & Mouse Shortcuts", "?"),
             MenuItem("check_updates", "Check for Updates...", ""),
-            MenuItem("replay_splash", "Show Startup Splash Screen", "F1"),
         ),
     ),
 )

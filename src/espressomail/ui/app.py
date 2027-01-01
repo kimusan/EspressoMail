@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import shutil
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field, replace
@@ -31,10 +32,13 @@ from espresso import (
     tick,
 )
 from espresso.beans import (
+    DOTS,
     CommandPalette,
     CommandPaletteCloseMsg,
     CommandPaletteSelectMsg,
     PaletteItem,
+    Spinner,
+    SpinnerTickMsg,
     StatusBar,
     StatusSection,
     ToastDismissMsg,
@@ -372,7 +376,7 @@ class EspressoMailApp(Model):
     def __init__(
         self,
         store: LocalStore | None = None,
-        show_splash: bool = True,
+        show_splash: bool | None = None,
         initial_theme: str = "",
         download_dir: str | Path | None = None,
         credential_validator: Callable[[AccountConfig], tuple[bool, str]] | None = None,
@@ -407,7 +411,8 @@ class EspressoMailApp(Model):
         )
 
         # Startup & Onboarding state
-        self.show_splash = show_splash
+        self.show_splash_startup: bool = self.store.get_setting("show_splash_startup", "1") == "1"
+        self.show_splash = self.show_splash_startup if show_splash is None else show_splash
         self.splash = SplashScreen(self.theme)
         self.show_onboarding = False
         self.onboarding_skipped = False
@@ -465,6 +470,16 @@ class EspressoMailApp(Model):
         # Background sync state
         self.is_syncing: bool = False
         self.sync_progress_text: str = ""
+        self.sync_spinner = Spinner(
+            frames=DOTS,
+            fps=10.0,
+            style=Style(),
+            tag="sync_spinner",
+        )
+        self._sync_spinner_active: bool = False
+        self._pending_bg_cmds: list[Cmd] = []
+        self._sync_clients: dict[str, IMAPClient] = {}
+        self._sync_clients_lock = threading.Lock()
         self._last_folder_sync: dict[tuple[str, str], float] = {}
         self.sync_queue: list[tuple[str, str, str]] = []
         self._sync_in_flight: tuple[str, str, str] | None = None
@@ -677,8 +692,16 @@ class EspressoMailApp(Model):
             return batch(*cmds) if cmds else None
 
         if any(acc.imap_password for acc in self.store.list_accounts(enabled_only=True)):
-            self.status_message = "Synchronizing IMAP accounts..."
+            self._start_full_sync_state(
+                progress_text="Starting sync...",
+                status_text="Synchronizing IMAP accounts...",
+            )
+            self._pending_bg_cmds.clear()
             cmds.append(self._sync_accounts_cmd)
+            self._sync_spinner_active = True
+            spin_cmd = self.sync_spinner.init()
+            if spin_cmd:
+                cmds.append(spin_cmd)
         elif self.auto_sync_interval > 0:
             cmds.append(tick(float(self.auto_sync_interval), AutoSyncTickMsg()))
         if self.imap_push_enabled and any(acc.imap_password for acc in self.store.list_accounts(enabled_only=True)):
@@ -963,8 +986,8 @@ class EspressoMailApp(Model):
                 self.active_folder = r.folder_name
                 break
 
-    def _rebuild_message_rows(self) -> None:
-        cur_id = self.selected_message.id if self.selected_message else None
+    def _rebuild_message_rows(self, preserve_cursor: bool = True) -> None:
+        cur_id = self.selected_message.id if (preserve_cursor and self.selected_message) else None
         raw_msgs = self.store.list_messages(
             account_id=self.active_account_id,
             folder=self.active_folder,
@@ -1010,7 +1033,7 @@ class EspressoMailApp(Model):
                     if r.message.id == cur_id:
                         self.message_cursor = idx
                         return
-            self.message_cursor = min(self.message_cursor, len(self.message_rows) - 1)
+            self.message_cursor = min(self.message_cursor, len(self.message_rows) - 1) if preserve_cursor else 0
         else:
             self.message_cursor = 0
 
@@ -1160,15 +1183,23 @@ class EspressoMailApp(Model):
     def update(self, msg: Msg) -> tuple[EspressoMailApp, Cmd | None]:
         """Process all TEA messages deterministically."""
         self._pending_toast_cmds.clear()
+        self._pending_bg_cmds.clear()
         orig_update = self._update_inner
         model, cmd = orig_update(msg)
+        bg_cmds = list(self._pending_bg_cmds)
+        self._pending_bg_cmds.clear()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None and bg_cmds:
+            if cmd is None:
+                cmd = batch(*bg_cmds) if len(bg_cmds) > 1 else bg_cmds[0]
+            else:
+                cmd = batch(cmd, *bg_cmds)
         if self._pending_toast_cmds:
             t_cmds = list(self._pending_toast_cmds)
             self._pending_toast_cmds.clear()
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                loop = None
             if loop is not None:
                 if cmd is None:
                     return model, batch(*t_cmds) if len(t_cmds) > 1 else t_cmds[0]
@@ -1197,6 +1228,14 @@ class EspressoMailApp(Model):
             self.width = max(80, msg.width)
             self.height = max(22, msg.height)
             self._update_reader_viewport(force=True)
+            return self, None
+
+        # 1b. Active sync spinner animation tick
+        if isinstance(msg, SpinnerTickMsg) and msg.tag == "sync_spinner":
+            if self.is_syncing:
+                self.sync_spinner, spin_cmd = self.sync_spinner.update(msg)
+                return self, spin_cmd
+            self._sync_spinner_active = False
             return self, None
 
         # 2. Toast notifications auto-dismiss
@@ -1341,6 +1380,7 @@ class EspressoMailApp(Model):
             self.desktop_notifications = msg.desktop_notifications
             self.notification_sound = msg.notification_sound
             self.check_updates_startup = getattr(msg, "check_updates_startup", True)
+            self.show_splash_startup = getattr(msg, "show_splash_startup", True)
             self.update_notice_mode = getattr(msg, "update_notice_mode", "toast")
             old_sync_interval = self.auto_sync_interval
             self.auto_sync_interval = msg.auto_sync_interval
@@ -1545,7 +1585,8 @@ class EspressoMailApp(Model):
                             break
                 self._update_reader_viewport(force=False)
 
-            self._rebuild_folder_rows()
+            if msg.action != "synced_folder" or msg.new_messages > 0 or msg.flags_updated > 0:
+                self._rebuild_folder_rows()
 
             if msg.action == "discovered_folders" or not self._sync_queue_active:
                 self._merge_discovered_into_queue(msg.remaining_steps)
@@ -1555,6 +1596,7 @@ class EspressoMailApp(Model):
             if not self.sync_queue:
                 self._reset_sync_queue()
                 self.is_syncing = False
+                self._sync_spinner_active = False
                 self.sync_progress_text = ""
                 err_suffix = f" (Warnings: {'; '.join(msg.errors)})" if msg.errors else ""
                 summary = (
@@ -1589,6 +1631,7 @@ class EspressoMailApp(Model):
                 )
             self._reset_sync_queue()
             self.is_syncing = False
+            self._sync_spinner_active = False
             self.sync_progress_text = ""
             if self.auto_sync_interval > 0:
                 return self, tick(float(self.auto_sync_interval), AutoSyncTickMsg())
@@ -1632,6 +1675,7 @@ class EspressoMailApp(Model):
                 )
             self._reset_sync_queue()
             self.is_syncing = False
+            self._sync_spinner_active = False
             self.sync_progress_text = ""
             return self, None
 
@@ -1646,6 +1690,7 @@ class EspressoMailApp(Model):
                 return self._schedule_next_sync_step(step_index=1, total_steps=len(self.sync_queue))
             self._reset_sync_queue()
             self.is_syncing = False
+            self._sync_spinner_active = False
             self.sync_progress_text = ""
             return self, None
 
@@ -2076,7 +2121,7 @@ class EspressoMailApp(Model):
                 self.reader_viewport, _ = self.reader_viewport.update(msg)
             return self, None
 
-        if msg.action == MouseAction.PRESS and msg.button == MouseButton.LEFT:
+        if msg.action in (MouseAction.PRESS, MouseAction.DOUBLE_CLICK) and msg.button == MouseButton.LEFT:
             self.focused_pane = target_pane
             if target_pane == "folders":
                 clicked_idx = self.folder_scroll + body_y
@@ -2087,13 +2132,17 @@ class EspressoMailApp(Model):
                     clicked_row: FolderTreeRow | None = node.value
                     if clicked_row is not None:
                         if clicked_row.is_header:
-                            self._toggle_account_collapse(clicked_row.account_id)
+                            if msg.action == MouseAction.PRESS:
+                                self._toggle_account_collapse(clicked_row.account_id)
                         elif not node.is_leaf and (
                             not clicked_row.selectable_mailbox or msg.x <= 8 + clicked_row.depth * 4
                         ):
-                            self._toggle_folder_expand(clicked_row)
+                            if msg.action == MouseAction.PRESS:
+                                self._toggle_folder_expand(clicked_row)
                         else:
                             cmd = self._activate_selected_folder()
+                            if msg.action == MouseAction.DOUBLE_CLICK:
+                                self.focused_pane = "messages"
                             return self, cmd
             elif target_pane == "messages":
                 if body_y >= 0:
@@ -2205,7 +2254,7 @@ class EspressoMailApp(Model):
                 self.active_folder = row.folder_name
                 self.message_cursor = 0
                 self.message_scroll = 0
-                self._rebuild_message_rows()
+                self._rebuild_message_rows(preserve_cursor=False)
                 cmd = self._on_message_selection_changed()
                 path_label = (
                     row.label
@@ -3255,12 +3304,68 @@ class EspressoMailApp(Model):
             message=f"No older messages found on server for {folder_display}.{err_suffix}",
         )
 
+    def _queue_sync_spinner_if_needed(self) -> None:
+        if self.is_syncing and not self._sync_spinner_active:
+            self._sync_spinner_active = True
+            spin_cmd = self.sync_spinner.init()
+            if spin_cmd:
+                self._pending_bg_cmds.append(spin_cmd)
+
+    def _get_sync_spinner_char(self) -> str:
+        frames = ("|", "/", "-", "\\") if self.icon_mode == "none" else self.sync_spinner.frames
+        return frames[self.sync_spinner.frame_idx % len(frames)]
+
+    def _acquire_sync_client(self, account: AccountConfig) -> IMAPClient:
+        with self._sync_clients_lock:
+            existing = self._sync_clients.get(account.id)
+            if existing is not None and getattr(existing, "_conn", None) is not None:
+                return existing
+        client = IMAPClient(account, timeout=20.0)
+        client.connect()
+        with self._sync_clients_lock:
+            self._sync_clients[account.id] = client
+        return client
+
+    def _drop_sync_client(self, account_id: str) -> None:
+        with self._sync_clients_lock:
+            client = self._sync_clients.pop(account_id, None)
+        if client is not None:
+            try:
+                client.disconnect()
+            except Exception:
+                pass
+
+    def _close_sync_clients(self) -> None:
+        with self._sync_clients_lock:
+            clients = list(self._sync_clients.values())
+            self._sync_clients.clear()
+        if not clients:
+            return
+
+        def _disconnect_all() -> None:
+            for c in clients:
+                try:
+                    c.disconnect()
+                except Exception:
+                    pass
+
+        try:
+            asyncio.get_running_loop()
+            threading.Thread(
+                target=_disconnect_all,
+                name="EspressoMail-IMAPClose",
+                daemon=True,
+            ).start()
+        except RuntimeError:
+            _disconnect_all()
+
     def _reset_sync_queue(self) -> None:
         self.sync_queue.clear()
         self._sync_in_flight = None
         self._sync_prioritized.clear()
         self._sync_completed_steps.clear()
         self._sync_queue_active = False
+        self._close_sync_clients()
 
     def _start_full_sync_state(self, progress_text: str, status_text: str) -> None:
         self._reset_sync_queue()
@@ -3268,6 +3373,7 @@ class EspressoMailApp(Model):
         self._sync_queue_active = True
         self.sync_progress_text = progress_text
         self.status_message = status_text
+        self._queue_sync_spinner_if_needed()
         if self.active_account_id != "*" and self.active_folder:
             acc = self.store.get_account(self.active_account_id)
             if acc and acc.imap_password:
@@ -3366,6 +3472,7 @@ class EspressoMailApp(Model):
         self._sync_prioritized.discard(next_step)
         self._sync_queue_active = True
         self.is_syncing = True
+        self._queue_sync_spinner_if_needed()
 
         acc_id, _, raw_folder = next_step
         acc = self.store.get_account(acc_id)
@@ -3439,39 +3546,42 @@ class EspressoMailApp(Model):
 
                 if action == "discover":
                     try:
-                        client = IMAPClient(acc, timeout=20.0)
-                        client.connect()
                         try:
+                            client = self._acquire_sync_client(acc)
                             remote_folders = client.list_remote_folders()
-                            if remote_folders:
-                                self.store.sync_remote_folders(acc.id, remote_folders)
-                                discovered_count = len(remote_folders)
-                            if remote_folders:
-                                local_map = {f.name: f for f in self.store.list_folders(acc.id)}
-                                cand_folders = [local_map.get(f.name, f) for f in remote_folders]
-                            else:
-                                cand_folders = self.store.list_folders(acc.id)
-                            selectable = [f for f in cand_folders if f.selectable and f.subscribed]
-                            active_pref = (
-                                self.active_folder
-                                if self.active_account_id in (acc.id, "*") and self.active_folder
-                                else ""
-                            )
-                            sorted_folders = sorted(
-                                selectable,
-                                key=lambda f: (
-                                    0 if active_pref and f.name == active_pref else 1,
-                                    0 if f.name.upper() == "INBOX" else 1,
-                                    len(f.path_parts),
-                                    f.name.lower(),
-                                ),
-                            )
-                            folder_steps = [(acc.id, "sync_folder", f.name) for f in sorted_folders]
-                            new_remaining = folder_steps + new_remaining
-                            new_total_steps = total_steps + len(folder_steps)
-                        finally:
-                            client.disconnect()
+                        except Exception:
+                            self._drop_sync_client(acc.id)
+                            client = self._acquire_sync_client(acc)
+                            remote_folders = client.list_remote_folders()
+
+                        if remote_folders:
+                            self.store.sync_remote_folders(acc.id, remote_folders)
+                            discovered_count = len(remote_folders)
+                        if remote_folders:
+                            local_map = {f.name: f for f in self.store.list_folders(acc.id)}
+                            cand_folders = [local_map.get(f.name, f) for f in remote_folders]
+                        else:
+                            cand_folders = self.store.list_folders(acc.id)
+                        selectable = [f for f in cand_folders if f.selectable and f.subscribed]
+                        active_pref = (
+                            self.active_folder
+                            if self.active_account_id in (acc.id, "*") and self.active_folder
+                            else ""
+                        )
+                        sorted_folders = sorted(
+                            selectable,
+                            key=lambda f: (
+                                0 if active_pref and f.name == active_pref else 1,
+                                0 if f.name.upper() == "INBOX" else 1,
+                                len(f.path_parts),
+                                f.name.lower(),
+                            ),
+                        )
+                        folder_steps = [(acc.id, "sync_folder", f.name) for f in sorted_folders]
+                        new_remaining = folder_steps + new_remaining
+                        new_total_steps = total_steps + len(folder_steps)
                     except Exception as exc:
+                        self._drop_sync_client(acc.id)
                         new_errors.append(f"{acc.email}: {exc}")
 
                     return SyncProgressMsg(
@@ -3492,19 +3602,24 @@ class EspressoMailApp(Model):
                     newly_arrived: tuple[EmailMessage, ...] = ()
                     flags_updated = 0
                     try:
-                        client = IMAPClient(acc, timeout=20.0)
-                        client.connect()
-                        try:
+                        client = self._acquire_sync_client(acc)
+                        step_synced = client.sync_single_folder(
+                            self.store,
+                            folder_name=folder_name,
+                            limit=self.fetch_batch_size,
+                        )
+                        if getattr(client, "last_connection_error", False) is True:
+                            self._drop_sync_client(acc.id)
+                            client = self._acquire_sync_client(acc)
                             step_synced = client.sync_single_folder(
                                 self.store,
                                 folder_name=folder_name,
                                 limit=self.fetch_batch_size,
                             )
-                            newly_arrived = tuple(getattr(client, "last_newly_arrived", []))
-                            flags_updated = int(getattr(client, "last_flags_updated", 0) or 0)
-                        finally:
-                            client.disconnect()
+                        newly_arrived = tuple(getattr(client, "last_newly_arrived", []))
+                        flags_updated = int(getattr(client, "last_flags_updated", 0) or 0)
                     except Exception as exc:
+                        self._drop_sync_client(acc.id)
                         new_errors.append(f"{acc.email} [{format_folder_display(folder_name) or folder_name}]: {exc}")
 
                     return SyncProgressMsg(
@@ -3698,6 +3813,7 @@ class EspressoMailApp(Model):
 
         self._reset_sync_queue()
         self.is_syncing = True
+        self._queue_sync_spinner_if_needed()
         self._sync_in_flight = (target_acc_id, "sync_folder", folder_to_sync)
         self.sync_progress_text = f"{tr('Syncing')} {folder_display}..."
         self.status_message = f"⟳ Synchronizing '{folder_display}' in background..."
@@ -4075,7 +4191,7 @@ class EspressoMailApp(Model):
                 line2_cut = truncate_ansi(line2_clean, inner_w)
                 line2 = line2_cut + (" " * max(0, inner_w - string_width(line2_cut)))
 
-                if is_sel and self.focused_pane == "messages":
+                if is_sel:
                     lines.append(
                         Style()
                         .bold(True)
@@ -4088,22 +4204,6 @@ class EspressoMailApp(Model):
                         Style()
                         .foreground(self.theme.bg_primary)
                         .background(self.theme.accent_primary)
-                        .width(inner_w)
-                        .render(line2)
-                    )
-                elif is_sel:
-                    lines.append(
-                        Style()
-                        .bold(True)
-                        .foreground(self.theme.accent_secondary)
-                        .background(self.theme.bg_highlight)
-                        .width(inner_w)
-                        .render(line1)
-                    )
-                    lines.append(
-                        Style()
-                        .foreground(self.theme.fg_primary)
-                        .background(self.theme.bg_highlight)
                         .width(inner_w)
                         .render(line2)
                     )
@@ -4204,52 +4304,52 @@ class EspressoMailApp(Model):
             bg=self.theme.bg_primary,
         ).render(self.reader_viewport.view())
 
+    @staticmethod
+    def _compact_path_tail(path: str, max_w: int) -> str:
+        """Shorten a folder path to max_w cells while keeping the leaf folder visible."""
+        if max_w <= 0:
+            return ""
+        if string_width(path) <= max_w:
+            return path
+        if "/" in path:
+            parts = [p for p in path.split("/") if p]
+            if len(parts) >= 2:
+                candidate = f"…/{parts[-1]}"
+                if string_width(candidate) <= max_w:
+                    for idx in range(len(parts) - 2, 0, -1):
+                        wider = f"…/{'/'.join(parts[idx:])}"
+                        if string_width(wider) <= max_w:
+                            candidate = wider
+                        else:
+                            break
+                    return candidate
+                return truncate_ansi(parts[-1], max_w)
+        return truncate_ansi(path, max_w)
+
+    def _format_sync_footer_text(self, text: str, max_w: int) -> str:
+        """Compact a sync status string (`Account / Folder/Sub`) to fit within max_w cells."""
+        if max_w <= 0 or not text:
+            return ""
+        display = text
+        sync_prefix = f"{tr('Syncing')} "
+        if display.startswith(sync_prefix):
+            display = display[len(sync_prefix):].strip()
+        if string_width(display) <= max_w:
+            return display
+        if " / " in display:
+            acc_part, folder_part = display.split(" / ", 1)
+            min_folder = min(string_width(folder_part), 8)
+            rem_with_full_acc = max_w - string_width(acc_part) - 3
+            if rem_with_full_acc >= min_folder:
+                return f"{acc_part} / {self._compact_path_tail(folder_part, rem_with_full_acc)}"
+            acc_short = truncate_ansi(acc_part, 6)
+            rem_with_short_acc = max_w - string_width(acc_short) - 3
+            if rem_with_short_acc >= min_folder:
+                return f"{acc_short} / {self._compact_path_tail(folder_part, rem_with_short_acc)}"
+            return self._compact_path_tail(folder_part, max_w)
+        return self._compact_path_tail(display, max_w)
+
     def _render_status_bar(self) -> str:
-        pane_badge = tr(self.focused_pane.upper())
-        left_sections = [
-            StatusSection(
-                f" {pane_badge} ",
-                style=Style()
-                .bold(True)
-                .foreground(self.theme.bg_primary)
-                .background(self.theme.accent_primary),
-                priority=3,
-            ),
-        ]
-        if self.is_syncing:
-            left_sections.append(
-                StatusSection(
-                    f" ⟳ {tr('SYNCING')} ",
-                    style=Style()
-                    .bold(True)
-                    .foreground(self.theme.bg_primary)
-                    .background(self.theme.accent_secondary),
-                    priority=4,
-                )
-            )
-            if self.sync_progress_text:
-                clean_prog = sanitize_terminal_text(self.sync_progress_text, multiline=False)
-                left_sections.append(
-                    StatusSection(
-                        f" {clean_prog} ",
-                        style=Style().foreground(self.theme.fg_primary),
-                        priority=2,
-                    )
-                )
-        else:
-            folder_ctx = (
-                tr("Unified Inbox")
-                if self.active_account_id == "*" and self.active_folder == "INBOX"
-                else (format_folder_display(self.active_folder) or self.active_folder)
-            )
-            clean_ctx = sanitize_terminal_text(folder_ctx, multiline=False)
-            left_sections.append(
-                StatusSection(
-                    f" {clean_ctx} ",
-                    style=Style().foreground(self.theme.fg_primary),
-                    priority=2,
-                )
-            )
         k_comp = self.keymap.get_display_key("compose", "c")
         k_help = self.keymap.get_display_key("show_shortcuts", "?")
         if self.focused_pane in ("messages", "reader"):
@@ -4271,23 +4371,124 @@ class EspressoMailApp(Model):
                 f"[{k_comp}]{tr('Compose')} [{k_search}]{tr('Search')} [{k_sync}]{tr('Sync')} "
                 f"[{k_thread}]{tr('Threads')} [{k_img}]{tr('Img')} [{k_help}]{tr('Help')}"
             )
-        bar = StatusBar(
-            left=left_sections,
-            center=[
-                StatusSection(
-                    center_text,
-                    style=Style().foreground(self.theme.fg_muted),
-                    priority=1,
-                )
-            ],
-            right=[
-                StatusSection(
-                    f"{tr('Msgs')}: {len(self.message_rows)}",
-                    style=Style().foreground(self.theme.accent_secondary),
-                    priority=3,
-                ),
-            ],
-            width=self.width,
-            background=self.theme.bg_statusbar,
+
+        center_sec = StatusSection(
+            center_text,
+            style=Style().foreground(self.theme.fg_muted),
+            priority=1,
         )
-        return bar.view()
+        right_sec = StatusSection(
+            f"{tr('Msgs')}: {len(self.message_rows)}",
+            style=Style().foreground(self.theme.accent_secondary),
+            priority=3,
+        )
+
+        total_w = max(10, self.width)
+        center_rendered = center_sec.render()
+        center_w = string_width(center_rendered)
+        right_rendered = right_sec.render()
+        right_w = string_width(right_rendered)
+
+        if total_w < 60:
+            left_fallback: list[StatusSection] = []
+            if self.is_syncing:
+                spin_ch = self._get_sync_spinner_char()
+                left_fallback.append(
+                    StatusSection(
+                        f" {spin_ch} {tr('SYNCING')} ",
+                        style=Style()
+                        .bold(True)
+                        .foreground(self.theme.bg_primary)
+                        .background(self.theme.accent_secondary),
+                        priority=4,
+                    )
+                )
+            return StatusBar(
+                left=left_fallback,
+                center=[center_sec],
+                right=[right_sec],
+                width=total_w,
+                background=self.theme.bg_statusbar,
+            ).view()
+
+        # Reserve a fixed left slot and right margin independent of folder path length
+        # so the shortcut menu stays anchored at a steady centered column during sync.
+        min_left_slot = min(26, max(18, total_w // 4))
+        right_reserve = max(right_w, 10)
+        ideal_center = max(0, (total_w - center_w) // 2)
+        target_start = max(ideal_center, min_left_slot + 1)
+
+        if target_start + center_w + 1 + right_reserve <= total_w:
+            center_start = target_start
+            draw_center = center_rendered
+        else:
+            center_start = min_left_slot + 1
+            avail_center = total_w - center_start - 1 - right_reserve
+            draw_center = truncate_ansi(center_rendered, avail_center) if avail_center >= 8 else ""
+
+        left_budget = max(0, center_start - 1)
+        left_parts: list[str] = []
+        used_left = 0
+
+        if self.is_syncing:
+            spin_ch = self._get_sync_spinner_char()
+            sync_sec = StatusSection(
+                f" {spin_ch} {tr('SYNCING')} ",
+                style=Style()
+                .bold(True)
+                .foreground(self.theme.bg_primary)
+                .background(self.theme.accent_secondary),
+                priority=4,
+            )
+            sync_rendered = sync_sec.render()
+            sync_w = string_width(sync_rendered)
+            if sync_w <= left_budget:
+                left_parts.append(sync_rendered)
+                used_left = sync_w
+            sep_w = 1 if left_parts else 0
+            rem_for_prog = left_budget - used_left - sep_w - 2  # outer spaces on prog_sec
+            if self.sync_progress_text and rem_for_prog >= 1:
+                clean_prog = sanitize_terminal_text(self.sync_progress_text, multiline=False)
+                short_prog = self._format_sync_footer_text(clean_prog, rem_for_prog)
+                if short_prog:
+                    prog_sec = StatusSection(
+                        f" {short_prog} ",
+                        style=Style().foreground(self.theme.fg_primary),
+                        priority=2,
+                    )
+                    left_parts.append(prog_sec.render())
+        else:
+            folder_ctx = (
+                tr("Unified Inbox")
+                if self.active_account_id == "*" and self.active_folder == "INBOX"
+                else (format_folder_display(self.active_folder) or self.active_folder)
+            )
+            clean_ctx = sanitize_terminal_text(folder_ctx, multiline=False)
+            rem_for_ctx = left_budget - 2
+            if clean_ctx and rem_for_ctx >= 1:
+                short_ctx = self._compact_path_tail(clean_ctx, rem_for_ctx)
+                if short_ctx:
+                    ctx_sec = StatusSection(
+                        f" {short_ctx} ",
+                        style=Style().foreground(self.theme.fg_primary),
+                        priority=2,
+                    )
+                    left_parts.append(ctx_sec.render())
+
+        left_str = " ".join(left_parts)
+        left_w = string_width(left_str)
+
+        if draw_center:
+            left_pad = max(1, center_start - left_w)
+            draw_center_w = string_width(draw_center)
+            right_pad = max(1, total_w - (left_w + left_pad + draw_center_w + right_w))
+            bar = f"{left_str}{' ' * left_pad}{draw_center}{' ' * right_pad}{right_rendered}"
+        else:
+            gap = max(0, total_w - left_w - right_w)
+            bar = f"{left_str}{' ' * gap}{right_rendered}"
+
+        final_line = truncate_ansi(bar, total_w)
+        line_w = string_width(final_line)
+        if line_w < total_w:
+            final_line += " " * (total_w - line_w)
+        return Style().background(self.theme.bg_statusbar).render(final_line)

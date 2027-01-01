@@ -373,7 +373,7 @@ class DMARCInspectorPlugin(BasePlugin):
                 "type": "bool",
                 "label": "Always Show Auth Details",
                 "default": "false",
-                "description": "Always display detailed SPF/DKIM/DMARC authentication box without pressing Ctrl+D",
+                "description": "Display detailed SPF/DKIM/DMARC authentication header in reading pane (toggleable with Ctrl+D)",
             },
         },
     )
@@ -382,12 +382,22 @@ class DMARCInspectorPlugin(BasePlugin):
         super().__init__(context)
         self._expanded_messages: set[str] = set()
 
+    def _is_auth_banner_visible(self, message: EmailMessage | None = None) -> bool:
+        always_show = self.context.get_setting("always_show_auth_banner", "false").lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        if message is not None and message.id in self._expanded_messages:
+            return True
+        return always_show
+
     def get_menu_items(self) -> Sequence[PluginMenuItem]:
         return (
             PluginMenuItem(
                 target_category="Tools",
                 action_id="dmarc_toggle_details",
-                label="Inspect SPF/DKIM/DMARC Auth",
+                label="Toggle SPF/DKIM/DMARC Header",
                 shortcut="Ctrl+D",
                 order=55,
             ),
@@ -397,8 +407,8 @@ class DMARCInspectorPlugin(BasePlugin):
         return (
             PluginCommand(
                 action_id="dmarc_toggle_details",
-                title="Security: Toggle SPF / DKIM / DMARC Inspector Details",
-                description="Show or hide full email authentication headers and DMARC aggregate report tables",
+                title="Security: Toggle SPF / DKIM / DMARC Header Visibility",
+                description="Show or hide the SPF/DKIM/DMARC authentication header in the reading pane",
                 category="Plugins",
                 default_key="ctrl+d",
                 pane_scope="reader",
@@ -425,7 +435,7 @@ class DMARCInspectorPlugin(BasePlugin):
             total_msgs = sum(r.total_messages for r in reports)
             badge = f"📊 DMARC Report ({total_msgs} msgs)"
 
-        label = "Hide Auth" if message.id in self._expanded_messages else "Auth Details"
+        label = "Hide Auth" if self._is_auth_banner_visible(message) else "Auth Details"
         return (
             ReaderActionPill(
                 action_id="dmarc_toggle_details",
@@ -447,12 +457,9 @@ class DMARCInspectorPlugin(BasePlugin):
         for att in message.attachments:
             reports.extend(extract_dmarc_reports_from_attachment(att))
 
-        always_show = self.context.get_setting("always_show_auth_banner", "false").lower() in ("1", "true", "yes")
         auto_dmarc = self.context.get_setting("auto_expand_dmarc_reports", "true").lower() in ("1", "true", "yes")
-        is_expanded = message.id in self._expanded_messages
-
-        show_auth_box = is_expanded or always_show
-        show_dmarc_box = bool(reports) and (auto_dmarc or is_expanded)
+        show_auth_box = self._is_auth_banner_visible(message)
+        show_dmarc_box = bool(reports) and (auto_dmarc or show_auth_box)
 
         if not show_auth_box and not show_dmarc_box:
             return rendered_body
@@ -545,21 +552,24 @@ class DMARCInspectorPlugin(BasePlugin):
     ) -> tuple[Any, Cmd | None]:
         if action_id == "dmarc_toggle_details":
             m = getattr(app, "selected_message", None)
-            if not m:
-                app.status_message = "No message selected to inspect."
-                return app, None
+            currently_visible = self._is_auth_banner_visible(m)
 
-            if m.id in self._expanded_messages:
-                self._expanded_messages.remove(m.id)
-                app.status_message = "Hidden SPF/DKIM/DMARC inspector details."
+            if currently_visible:
+                self.context.set_setting("always_show_auth_banner", "false")
+                self._expanded_messages.clear()
+                app.status_message = "Hidden SPF/DKIM/DMARC auth header (Ctrl+D to show)."
             else:
-                self._expanded_messages.add(m.id)
-                auth = parse_auth_headers(m.raw_headers)
-                app.status_message = f"🛡️ Auth Inspector: SPF={auth.spf.upper()}, DKIM={auth.dkim.upper()}, DMARC={auth.dmarc.upper()}"
-                if hasattr(app, "toasts"):
-                    app.toasts.add(auth.overall_badge, level=ToastLevel.INFO)
+                self.context.set_setting("always_show_auth_banner", "true")
+                if m is not None:
+                    self._expanded_messages.add(m.id)
+                app.status_message = "Showing SPF/DKIM/DMARC auth header (Ctrl+D to hide)."
 
-            app._update_reader_viewport(force=True)
+            if hasattr(app, "_notify_toast"):
+                app._notify_toast(app.status_message, level=ToastLevel.INFO)
+            elif hasattr(app, "toasts"):
+                app.toasts.add(app.status_message, level=ToastLevel.INFO)
+            if hasattr(app, "_update_reader_viewport"):
+                app._update_reader_viewport(force=True)
             return app, None
 
         return app, None

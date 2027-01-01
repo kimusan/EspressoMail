@@ -763,6 +763,50 @@ class TestSecurityAndUtilityPlugins(BaseTestCase):
         self.assertIn("DMARC Aggregate Report: example.com", transformed)
         self.assertIn("192.0.2.44", transformed)
 
+    def test_dmarc_ctrl_d_toggles_header_visibility(self) -> None:
+        from espresso import KeyMsg
+        from espressomail.ui.app import EspressoMailApp
+
+        populate_test_store(self.store)
+        self.store.set_plugin_setting("dmarc_inspector", "always_show_auth_banner", "true")
+
+        # Ensure first message in store has auth headers
+        app = EspressoMailApp(store=self.store, show_splash=False)
+        target_msg = app.selected_message
+        self.assertIsNotNone(target_msg)
+        assert target_msg is not None
+        target_msg.raw_headers["Authentication-Results"] = (
+            "mx.example.com; spf=pass; dkim=pass header.i=@example.com; dmarc=pass"
+        )
+        self.store.save_message(target_msg)
+        app.refresh_data()
+
+        # 1. Initially visible in reader body AND border title
+        reader_text = "\n".join(app.reader_viewport.lines)
+        self.assertIn("Email Authentication Inspector (SPF / DKIM / DMARC)", reader_text)
+        pills = app.plugin_manager.get_reader_actions(app.selected_message)
+        self.assertTrue(any("SPF" in p.badge for p in pills))
+
+        # 2. Press Ctrl+D -> actually hides the header in reader body, border title remains
+        app, _ = app.update(KeyMsg("ctrl+d"))
+        reader_text = "\n".join(app.reader_viewport.lines)
+        self.assertNotIn("Email Authentication Inspector (SPF / DKIM / DMARC)", reader_text)
+        self.assertEqual(
+            self.store.get_plugin_setting("dmarc_inspector", "always_show_auth_banner", ""),
+            "false",
+        )
+        pills = app.plugin_manager.get_reader_actions(app.selected_message)
+        self.assertTrue(any("SPF" in p.badge for p in pills))
+
+        # 3. Press Ctrl+D again -> shows the header again
+        app, _ = app.update(KeyMsg("ctrl+d"))
+        reader_text = "\n".join(app.reader_viewport.lines)
+        self.assertIn("Email Authentication Inspector (SPF / DKIM / DMARC)", reader_text)
+        self.assertEqual(
+            self.store.get_plugin_setting("dmarc_inspector", "always_show_auth_banner", ""),
+            "true",
+        )
+
     def test_phishing_scanner_detection_rules(self) -> None:
         from espressomail.plugins.phishing_scanner import (
             PhishingScannerPlugin,

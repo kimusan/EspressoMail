@@ -438,6 +438,23 @@ def parse_imap_list_response(item: bytes | tuple[Any, ...]) -> tuple[str, str, s
     return flags, delim, name_raw
 
 
+def compress_uid_ranges(uids: Sequence[int]) -> str:
+    """Compress sorted positive integer UIDs into compact IMAP sequence sets (e.g. '1:5,10,12:14')."""
+    clean = sorted({int(u) for u in uids if int(u) > 0})
+    if not clean:
+        return ""
+    parts: list[str] = []
+    start = prev = clean[0]
+    for u in clean[1:]:
+        if u == prev + 1:
+            prev = u
+        else:
+            parts.append(str(start) if start == prev else f"{start}:{prev}")
+            start = prev = u
+    parts.append(str(start) if start == prev else f"{start}:{prev}")
+    return ",".join(parts)
+
+
 class IMAPClient:
     """Client for synchronizing folders, messages, and flags with an IMAP4 server."""
 
@@ -447,6 +464,10 @@ class IMAPClient:
         self._conn: imaplib.IMAP4 | None = None
         self.last_newly_arrived: list[EmailMessage] = []
         self.last_flags_updated: int = 0
+        self.last_connection_error: bool = False
+        self._selected_mailbox: tuple[str, bool] | None = None
+        self._selected_info: dict[str, int] = {"exists": -1, "uidnext": 0, "highestmodseq": 0}
+        self._folder_sync_cache: dict[str, tuple[int, int, int]] = {}
 
     def __enter__(self) -> IMAPClient:
         self.connect()
@@ -464,6 +485,9 @@ class IMAPClient:
         """Connect and authenticate to the configured IMAP server."""
         if self._conn is not None:
             return
+        self.last_connection_error = False
+        self._selected_mailbox = None
+        self._selected_info = {"exists": -1, "uidnext": 0, "highestmodseq": 0}
         if not self.account.imap_host.strip():
             raise ValueError("IMAP host is required.")
         if not self.account.imap_username.strip() or not self.account.imap_password:
@@ -503,6 +527,8 @@ class IMAPClient:
 
     def disconnect(self) -> None:
         """Gracefully close and logout from the IMAP connection."""
+        self._selected_mailbox = None
+        self._selected_info = {"exists": -1, "uidnext": 0, "highestmodseq": 0}
         if self._conn is not None:
             try:
                 self._conn.logout()
@@ -608,10 +634,60 @@ class IMAPClient:
             logger.debug("Raw IDLE fallback error: %s", exc)
             return False, f"error: {exc}", 0
 
-    def _select_mailbox(self, folder: str, readonly: bool = True) -> bool:
+    def _record_select_metadata(self, data: Sequence[Any] | None) -> None:
+        """Extract EXISTS, UIDNEXT, and HIGHESTMODSEQ from the last SELECT/EXAMINE response."""
+        exists = -1
+        uidnext = 0
+        highestmodseq = 0
+        if data:
+            first = data[0]
+            if isinstance(first, (bytes, bytearray)):
+                txt = first.decode("ascii", errors="ignore").strip()
+                if txt.isdigit():
+                    exists = int(txt)
+            elif isinstance(first, str) and first.strip().isdigit():
+                exists = int(first.strip())
+
+        ur = getattr(self._conn, "untagged_responses", None)
+        if isinstance(ur, dict):
+            un_list = ur.get("UIDNEXT")
+            if isinstance(un_list, list) and un_list:
+                raw_un = un_list[-1]
+                s_un = raw_un.decode("ascii", errors="ignore") if isinstance(raw_un, (bytes, bytearray)) else str(raw_un)
+                if s_un.strip().isdigit():
+                    uidnext = int(s_un.strip())
+
+            hm_list = ur.get("HIGHESTMODSEQ")
+            if isinstance(hm_list, list) and hm_list:
+                raw_hm = hm_list[-1]
+                s_hm = raw_hm.decode("ascii", errors="ignore") if isinstance(raw_hm, (bytes, bytearray)) else str(raw_hm)
+                if s_hm.strip().isdigit():
+                    highestmodseq = int(s_hm.strip())
+
+            if not uidnext or not highestmodseq:
+                for ok_item in ur.get("OK", []) or []:
+                    ok_s = ok_item.decode("ascii", errors="ignore") if isinstance(ok_item, (bytes, bytearray)) else str(ok_item)
+                    if not uidnext:
+                        m_un = re.search(r"\[UIDNEXT\s+(\d+)\]", ok_s, re.IGNORECASE)
+                        if m_un:
+                            uidnext = int(m_un.group(1))
+                    if not highestmodseq:
+                        m_hm = re.search(r"\[HIGHESTMODSEQ\s+(\d+)\]", ok_s, re.IGNORECASE)
+                        if m_hm:
+                            highestmodseq = int(m_hm.group(1))
+
+        self._selected_info = {
+            "exists": exists,
+            "uidnext": uidnext,
+            "highestmodseq": highestmodseq,
+        }
+
+    def _select_mailbox(self, folder: str, readonly: bool = True, force: bool = False) -> bool:
         """Select an IMAP mailbox, handling both quoted and unquoted mailbox names across server types."""
         if self._conn is None:
             return False
+        if not force and self._selected_mailbox == (folder, readonly):
+            return True
         candidates: list[str] = []
         clean = folder.strip()
         if " " in clean or "\t" in clean or "(" in clean or ")" in clean:
@@ -625,18 +701,23 @@ class IMAPClient:
 
         for candidate in candidates:
             try:
-                status, _ = self._conn.select(candidate, readonly=readonly)
+                status, data = self._conn.select(candidate, readonly=readonly)
                 if status == "OK":
+                    self._selected_mailbox = (folder, readonly)
+                    self._record_select_metadata(data)
                     return True
             except UnicodeEncodeError:
                 try:
-                    status, _ = self._conn.select(candidate.encode("utf-8"), readonly=readonly)  # type: ignore[arg-type]
+                    status, data = self._conn.select(candidate.encode("utf-8"), readonly=readonly)  # type: ignore[arg-type]
                     if status == "OK":
+                        self._selected_mailbox = (folder, readonly)
+                        self._record_select_metadata(data)
                         return True
                 except Exception:
                     continue
             except Exception:
                 continue
+        self._selected_mailbox = None
         return False
 
     def list_remote_folders(self) -> list[Folder]:
@@ -748,36 +829,68 @@ class IMAPClient:
         if not self._select_mailbox(folder, readonly=True):
             return []
 
-        search_query = (
-            f"UID 1:{before_uid - 1}"
-            if (before_uid is not None and before_uid > 1)
-            else "ALL"
-        )
-        status, search_data = self._conn.uid("SEARCH", search_query)
-        if status != "OK" or not search_data:
-            status, search_data = self._conn.uid("SEARCH", None, search_query)
-        if status != "OK" or not search_data or not search_data[0]:
+        exists = self._selected_info.get("exists", -1)
+        if exists == 0:
             return []
 
-        raw_uids = search_data[0]
-        if isinstance(raw_uids, bytes):
-            uid_tokens = raw_uids.split()
-        else:
-            uid_tokens = str(raw_uids).encode("ascii", errors="ignore").split()
+        recent_uids: list[int] = []
 
-        uids = [int(u) for u in uid_tokens if u.isdigit()]
-        if not uids:
-            return []
+        # Fast-path: use sequence number range max(1, exists - limit + 1):exists instead of UID SEARCH ALL
+        if before_uid is None and exists > 0 and hasattr(self._conn, "fetch"):
+            seq_start = max(1, exists - limit + 1)
+            seq_range = f"{seq_start}:{exists}"
+            try:
+                f_status, f_data = self._conn.fetch(seq_range, "(UID)")
+                if f_status == "OK" and f_data:
+                    seq_uids: list[int] = []
+                    for item in f_data:
+                        raw_meta = item[0] if isinstance(item, tuple) and item else item
+                        if isinstance(raw_meta, (bytes, bytearray)):
+                            line = _decode_imap_wire_bytes(bytes(raw_meta))
+                        elif isinstance(raw_meta, str):
+                            line = raw_meta
+                        else:
+                            continue
+                        uid_m = re.search(r"UID\s+(\d+)", line, re.IGNORECASE)
+                        if uid_m:
+                            seq_uids.append(int(uid_m.group(1)))
+                    if seq_uids:
+                        recent_uids = list(reversed(sorted(set(seq_uids))))
+            except Exception:
+                recent_uids = []
 
-        if before_uid is not None:
-            candidate_uids = [u for u in uids if u < before_uid]
-        else:
-            candidate_uids = uids
+        if not recent_uids:
+            search_query = (
+                f"UID 1:{before_uid - 1}"
+                if (before_uid is not None and before_uid > 1)
+                else "ALL"
+            )
+            status, search_data = self._conn.uid("SEARCH", search_query)
+            if status != "OK" or not search_data:
+                status, search_data = self._conn.uid("SEARCH", None, search_query)
+            if status != "OK" or not search_data or not search_data[0]:
+                return []
 
-        if not candidate_uids:
-            return []
+            raw_uids = search_data[0]
+            if isinstance(raw_uids, bytes):
+                uid_tokens = raw_uids.split()
+            else:
+                uid_tokens = str(raw_uids).encode("ascii", errors="ignore").split()
 
-        recent_uids = list(reversed(candidate_uids[-limit:]))
+            uids = [int(u) for u in uid_tokens if u.isdigit()]
+            if not uids:
+                return []
+
+            if before_uid is not None:
+                candidate_uids = [u for u in uids if u < before_uid]
+            else:
+                candidate_uids = uids
+
+            if not candidate_uids:
+                return []
+
+            recent_uids = list(reversed(candidate_uids[-limit:]))
+
         if skip_uids:
             recent_uids = [u for u in recent_uids if u not in skip_uids]
         if not recent_uids:
@@ -785,11 +898,11 @@ class IMAPClient:
 
         messages: list[EmailMessage] = []
 
-        # Fetch in batches of 10 UIDs to minimize round-trip latency while keeping memory bounded
-        batch_size = 10
+        # Fetch in batches of 25 UIDs using compressed UID ranges to cut round-trips
+        batch_size = 25
         for i in range(0, len(recent_uids), batch_size):
             batch = recent_uids[i : i + batch_size]
-            uid_set = ",".join(str(u) for u in batch)
+            uid_set = compress_uid_ranges(batch)
             try:
                 f_status, f_data = self._conn.uid("FETCH", uid_set, "(UID FLAGS BODY.PEEK[])")
             except Exception:
@@ -829,10 +942,10 @@ class IMAPClient:
             return []
 
         parsed_flags: list[tuple[int, bool, bool, bool]] = []
-        batch_size = 200
+        batch_size = 500
         for i in range(0, len(clean_uids), batch_size):
             batch = clean_uids[i : i + batch_size]
-            uid_set = ",".join(str(u) for u in batch)
+            uid_set = compress_uid_ranges(batch)
             try:
                 f_status, f_data = self._conn.uid("FETCH", uid_set, "(UID FLAGS)")
             except Exception:
@@ -1069,27 +1182,56 @@ class IMAPClient:
         count = 0
         self.last_newly_arrived = []
         self.last_flags_updated = 0
+        self.last_connection_error = False
         try:
+            exists = -1
+            uidnext = 0
+            highestmodseq = 0
             local_uid_flags: dict[int, tuple[str, bool, bool, bool]] = {}
-            if self._conn is not None and hasattr(store, "get_folder_uid_flags"):
-                local_uid_flags = store.get_folder_uid_flags(self.account.id, folder_name)
-                if local_uid_flags:
-                    remote_flags = self.fetch_flags_for_uids(
-                        folder_name, list(local_uid_flags.keys())
-                    )
-                    if remote_flags and hasattr(store, "sync_uid_flags"):
-                        self.last_flags_updated = store.sync_uid_flags(
-                            self.account.id, folder_name, remote_flags
-                        )
 
-            if local_uid_flags and self._conn is not None:
-                fetched = self.fetch_recent_messages(
-                    folder=folder_name,
-                    limit=limit,
-                    skip_uids=set(local_uid_flags.keys()),
+            if self._conn is not None:
+                if not self._select_mailbox(folder_name, readonly=True, force=True):
+                    return 0
+                exists = self._selected_info.get("exists", -1)
+                uidnext = self._selected_info.get("uidnext", 0)
+                highestmodseq = self._selected_info.get("highestmodseq", 0)
+
+                if exists == 0:
+                    return 0
+                if highestmodseq > 0 and self._folder_sync_cache.get(folder_name) == (exists, uidnext, highestmodseq):
+                    return 0
+
+                if hasattr(store, "get_folder_uid_flags"):
+                    local_uid_flags = store.get_folder_uid_flags(self.account.id, folder_name)
+                    if local_uid_flags:
+                        remote_flags = self.fetch_flags_for_uids(
+                            folder_name, list(local_uid_flags.keys())
+                        )
+                        if remote_flags and hasattr(store, "sync_uid_flags"):
+                            self.last_flags_updated = store.sync_uid_flags(
+                                self.account.id, folder_name, remote_flags
+                            )
+
+                max_local_uid = max(local_uid_flags.keys()) if local_uid_flags else 0
+                skip_body_fetch = bool(
+                    local_uid_flags
+                    and uidnext > 0
+                    and max_local_uid >= (uidnext - 1)
+                    and (exists < 0 or len(local_uid_flags) >= min(exists, limit))
                 )
+                if skip_body_fetch:
+                    fetched = []
+                elif local_uid_flags:
+                    fetched = self.fetch_recent_messages(
+                        folder=folder_name,
+                        limit=limit,
+                        skip_uids=set(local_uid_flags.keys()),
+                    )
+                else:
+                    fetched = self.fetch_recent_messages(folder=folder_name, limit=limit)
             else:
                 fetched = self.fetch_recent_messages(folder=folder_name, limit=limit)
+
             if fetched:
                 if hasattr(store, "save_messages_with_new"):
                     _, new_msgs = store.save_messages_with_new(fetched)
@@ -1102,7 +1244,16 @@ class IMAPClient:
                     account_email=self.account.email,
                 )
                 count = len(new_msgs)
-            store.refresh_folder_counts(self.account.id, folder_name)
+
+            if count > 0 or self.last_flags_updated > 0:
+                store.refresh_folder_counts(self.account.id, folder_name)
+            if highestmodseq > 0 and self._conn is not None:
+                self._folder_sync_cache[folder_name] = (exists, uidnext, highestmodseq)
+        except (imaplib.IMAP4.abort, OSError, EOFError):
+            self.last_connection_error = True
+            self._selected_mailbox = None
+            self.last_newly_arrived = []
+            self.last_flags_updated = 0
         except Exception:
             self.last_newly_arrived = []
             self.last_flags_updated = 0

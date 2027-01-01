@@ -218,7 +218,7 @@ def get_modal_title(modal_id: str, mode: str = "emoji", extra: str = "") -> str:
         "preferences": (
             "⚙️",
             "⚙",
-            tr("Preferences & Configuration"),
+            tr("Preferences"),
         ),
         "confirm_exit": ("🚪", "✕", tr("Confirm Exit")),
         "download_attachments": (

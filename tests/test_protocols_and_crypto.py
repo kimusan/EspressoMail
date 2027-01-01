@@ -981,6 +981,91 @@ class TestProtocolsAndCrypto(unittest.TestCase):
         self.assertIn("INBOX", discovered_search_res)
         self.assertEqual(discovered_search_res["INBOX"], [42])
 
+    def test_imap_compress_uid_ranges_and_sync_fast_paths(self) -> None:
+        """Verify UID range compression, sequence-range fetch without UID SEARCH ALL, and metadata fast paths."""
+        from unittest.mock import MagicMock
+        from espressomail.models.entities import EmailMessage
+        from espressomail.protocols.imap_client import IMAPClient, compress_uid_ranges
+        from espressomail.storage.database import LocalStore
+
+        # 1. UID range compression
+        self.assertEqual(compress_uid_ranges([]), "")
+        self.assertEqual(compress_uid_ranges([5]), "5")
+        self.assertEqual(compress_uid_ranges([3, 1, 2, 7, 8, 9, 12, 5]), "1:3,5,7:9,12")
+
+        store = LocalStore(":memory:")
+        try:
+            store.save_account(self.account)
+
+            # 2. Empty folder fast-path (EXISTS == 0 skips SEARCH and FETCH completely)
+            client = IMAPClient(self.account)
+            conn = MagicMock()
+            conn.untagged_responses = {"EXISTS": [b"0"], "UIDNEXT": [b"1"]}
+            conn.select.return_value = ("OK", [b"0"])
+            client._conn = conn
+            client._connected = True
+
+            synced = client.sync_single_folder(store, folder_name="Trash", limit=50)
+            self.assertEqual(synced, 0)
+            conn.uid.assert_not_called()
+            conn.fetch.assert_not_called()
+
+            # 3. Sequence-range fetch for recent messages avoids UID SEARCH ALL when fetch() is available
+            raw_msg = (
+                b"From: Alice <alice@example.com>\r\n"
+                b"To: Test User <test@example.com>\r\n"
+                b"Subject: Fast Sync\r\n"
+                b"Message-ID: <fast1@example.com>\r\n"
+                b"\r\nHello\r\n"
+            )
+            conn2 = MagicMock()
+            conn2.untagged_responses = {
+                "EXISTS": [b"500"],
+                "OK": [b"[UIDNEXT 502] Next", b"[HIGHESTMODSEQ 42] ModSeq"],
+            }
+            conn2.select.return_value = ("OK", [b"500"])
+            conn2.fetch.return_value = ("OK", [b"500 (UID 501)"])
+            conn2.uid.return_value = ("OK", [(b"501 (UID 501 FLAGS (\\Seen) BODY[] {120})", raw_msg)])
+
+            client2 = IMAPClient(self.account)
+            client2._conn = conn2
+            client2._connected = True
+            synced2 = client2.sync_single_folder(store, folder_name="INBOX", limit=25)
+            self.assertEqual(synced2, 1)
+            # Only 1 SELECT per sync_single_folder call, sequence fetch 476:500 instead of UID SEARCH ALL
+            self.assertEqual(conn2.select.call_count, 1)
+            conn2.fetch.assert_called_once_with("476:500", "(UID)")
+            uid_commands = [call.args[0].upper() for call in conn2.uid.call_args_list]
+            self.assertNotIn("SEARCH", uid_commands)
+
+            # 4. Second sync with identical (exists, uidnext, highestmodseq) uses fast-exit without uid calls
+            conn2.uid.reset_mock()
+            conn2.fetch.reset_mock()
+            conn2.untagged_responses = {
+                "EXISTS": [b"500"],
+                "OK": [b"[UIDNEXT 502] Next", b"[HIGHESTMODSEQ 42] ModSeq"],
+            }
+            synced3 = client2.sync_single_folder(store, folder_name="INBOX", limit=25)
+            self.assertEqual(synced3, 0)
+            conn2.uid.assert_not_called()
+            conn2.fetch.assert_not_called()
+
+            # 5. UIDNEXT fast-path when HIGHESTMODSEQ is absent but local max UID == uidnext - 1
+            conn3 = MagicMock()
+            conn3.untagged_responses = {"EXISTS": [b"1"], "OK": [b"[UIDNEXT 502] Next"]}
+            conn3.select.return_value = ("OK", [b"1"])
+            conn3.uid.return_value = ("OK", [b"501 (UID 501 FLAGS (\\Seen))"])
+            client3 = IMAPClient(self.account)
+            client3._conn = conn3
+            client3._connected = True
+            synced4 = client3.sync_single_folder(store, folder_name="INBOX", limit=25)
+            self.assertEqual(synced4, 0)
+            conn3.fetch.assert_not_called()
+            uid_cmds3 = [call.args[0].upper() for call in conn3.uid.call_args_list]
+            self.assertNotIn("SEARCH", uid_cmds3)
+        finally:
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

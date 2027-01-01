@@ -42,7 +42,7 @@ ACTION_DESCRIPTIONS: dict[str, str] = {
     "sieve_filters": "Manage Sieve mail filtering rules",
     "pgp_manager": "Open PGP keyring and key manager",
     "account_settings": "Open account settings and credentials",
-    "preferences": "Open general preferences and configuration",
+    "preferences": "Open preferences",
     "new_account": "Add new email account wizard",
     "show_shortcuts": "Show keyboard and mouse shortcut reference",
     "quit_app": "Quit EspressoMail",

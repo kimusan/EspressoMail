@@ -4810,6 +4810,276 @@ class TestUIAndApp(unittest.TestCase):
         self.assertEqual(len(mixed_keys), 1)
         self.assertEqual(mixed_keys[0].key.name, "c")
 
+    def test_sync_spinner_animation_and_pooled_sync_client_reuse(self) -> None:
+        """Verify status bar displays an animated DOTS spinner during sync and reuses IMAP connections."""
+        from unittest.mock import MagicMock, patch
+        from espresso.beans.spinner import DOTS, SpinnerTickMsg
+        from espressomail.models.entities import Folder
+        from espressomail.ui.app import SyncProgressMsg
+
+        populate_test_store(self.store)
+        app = EspressoMailApp(store=self.store, show_splash=False)
+        app.desktop_notifications = False
+        app.auto_sync_interval = 0
+
+        # 1. Start sync -> active spinner rendered in status bar using DOTS frames (not static ⟳)
+        app._start_full_sync_state(progress_text="Syncing...", status_text="Syncing...")
+        bar_0 = app._render_status_bar()
+        self.assertIn("SYNCING", bar_0)
+        self.assertNotIn("⟳", bar_0)
+        self.assertIn(DOTS[0], bar_0)
+
+        # Advance spinner via SpinnerTickMsg while syncing
+        app, next_spin_cmd = app.update(SpinnerTickMsg(tag="sync_spinner", frame=1))
+        self.assertIsNotNone(next_spin_cmd)
+        bar_1 = app._render_status_bar()
+        self.assertIn(DOTS[1], bar_1)
+
+        # Advance a second frame cleanly
+        app, next_spin_cmd2 = app.update(SpinnerTickMsg(tag="sync_spinner", frame=2))
+        self.assertIsNotNone(next_spin_cmd2)
+        self.assertIn(DOTS[2], app._render_status_bar())
+
+        # Stopping sync stops further spinner ticks
+        app.is_syncing = False
+        app, stop_cmd = app.update(SpinnerTickMsg(tag="sync_spinner", frame=3))
+        self.assertIsNone(stop_cmd)
+        self.assertFalse(app._sync_spinner_active)
+
+        # 2. Pooled IMAP connection reuse across discover + sync_folder steps
+        app._reset_sync_queue()
+        enabled_accs = [a for a in self.store.list_accounts(enabled_only=True) if a.imap_password]
+        with patch("espressomail.ui.app.IMAPClient") as MockIMAP:
+            mock_client = MagicMock()
+            mock_client.last_connection_error = False
+            mock_client.last_flags_updated = 0
+            mock_client.last_newly_arrived = []
+            mock_client.list_remote_folders.return_value = [
+                Folder(id="f_oss_inbox", account_id="acc_oss", name="INBOX", display_name="Inbox"),
+                Folder(id="f_oss_archive", account_id="acc_oss", name="Archive", display_name="Archive"),
+            ]
+            mock_client.sync_single_folder.return_value = 0
+            MockIMAP.return_value = mock_client
+
+            # First discover step connects the first account and leaves client pooled
+            app._start_full_sync_state(progress_text="Syncing...", status_text="Syncing...")
+            cur_msg = app._sync_accounts_cmd()
+            self.assertIsInstance(cur_msg, SyncProgressMsg)
+            self.assertEqual(mock_client.connect.call_count, 1)
+            self.assertEqual(mock_client.disconnect.call_count, 0)
+
+            steps = 0
+            while app.is_syncing and cur_msg is not None and steps < 20:
+                app, next_cmd = app.update(cur_msg)
+                if not app.is_syncing or next_cmd is None:
+                    break
+                cur_msg = next_cmd()
+                steps += 1
+
+            # Across discover + all folder steps, each account connected only once
+            self.assertFalse(app.is_syncing)
+            self.assertFalse(app._sync_spinner_active)
+            self.assertEqual(mock_client.connect.call_count, len(enabled_accs))
+            self.assertGreaterEqual(mock_client.sync_single_folder.call_count, 2 * len(enabled_accs))
+            self.assertGreaterEqual(mock_client.disconnect.call_count, len(enabled_accs))
+
+    def test_footer_shortcut_menu_steady_centered_and_compact_sync_path(self) -> None:
+        """Verify footer shortcuts hold a steady centered column and long sync paths compact cleanly."""
+        from espresso.crema import string_width, strip_ansi
+
+        populate_test_store(self.store)
+        app = EspressoMailApp(store=self.store, show_splash=False)
+        app.desktop_notifications = False
+        app.focused_pane = "messages"
+        app.refresh_data()
+
+        sample_paths = [
+            (False, ""),
+            (True, "Syncing Work / INBOX"),
+            (True, "Syncing Work / Archive/2025/Clients/ACME/Invoices/Receipts"),
+            (True, "Syncing VeryLongAccountDisplayName / Sent"),
+        ]
+
+        for term_width in (120, 160):
+            app.width = term_width
+            shortcut_cols: list[int] = []
+            for syncing, prog_text in sample_paths:
+                app.is_syncing = syncing
+                app.sync_progress_text = prog_text
+                rendered = app._render_status_bar()
+                self.assertEqual(string_width(rendered), term_width)
+                plain = strip_ansi(rendered)
+                self.assertNotIn("MESSAGES", plain)
+                self.assertNotIn("FOLDERS", plain)
+                self.assertNotIn("READER", plain)
+                col = plain.index("[c]Compose")
+                shortcut_cols.append(col)
+                if prog_text.endswith("Receipts"):
+                    self.assertIn("Receipts", plain)
+                    if term_width == 160:
+                        self.assertIn("…/", plain)
+
+            # Shortcut menu column must not shift regardless of sync state or folder path length
+            self.assertEqual(len(set(shortcut_cols)), 1)
+            menu_text = "[c]Compose [e]Archive [d]Trash [s]Star [u]Read [v]Move [?]Help"
+            expected_center = (term_width - len(menu_text)) // 2
+            self.assertEqual(shortcut_cols[0], expected_center)
+
+    def test_help_menu_no_splash_and_startup_splash_preference(self) -> None:
+        """Verify Help menu omits Show Startup Splash Screen and Preferences persists startup splash setting."""
+        from espresso.crema import strip_ansi
+        from espressomail.ui.modals import PreferencesModal, PreferencesSavedMsg
+        from espressomail.ui.splash import SplashDoneMsg
+
+        populate_test_store(self.store)
+        app_default = EspressoMailApp(store=self.store)
+        self.assertTrue(app_default.show_splash)
+
+        # 1. Help menu must not contain Show Startup Splash Screen / replay_splash
+        help_menu = next((m for m in app_default.menu_bar.categories if m.title == "Help"), None)
+        self.assertIsNotNone(help_menu)
+        assert help_menu is not None
+        action_ids = [item.action_id for item in help_menu.items]
+        labels = [item.label for item in help_menu.items]
+        self.assertNotIn("replay_splash", action_ids)
+        self.assertNotIn("Show Startup Splash Screen", labels)
+
+        # Dismiss splash screen before opening/applying Preferences
+        app_default, _ = app_default.update(SplashDoneMsg())
+        self.assertFalse(app_default.show_splash)
+
+        # 2. PreferencesModal Tab 3 (Keys & System) exposes Startup Splash Screen row 6
+        pref = PreferencesModal(self.store, current_theme=app_default.theme, download_dir="/tmp")
+        pref, _ = pref.update(KeyMsg("4"))
+        self.assertEqual(pref.active_tab, 3)
+        rendered_tab3 = strip_ansi(pref.view(90, 30))
+        self.assertIn("Startup Splash Screen:", rendered_tab3)
+
+        pref.focus_idx = 6
+        pref, _ = pref.update(KeyMsg("right"))
+        self.assertFalse(pref.show_splash_startup)
+
+        pref, save_cmd = pref.update(KeyMsg("ctrl+s"))
+        self.assertIsNotNone(save_cmd)
+        saved_msg = save_cmd() if callable(save_cmd) else None
+        self.assertIsInstance(saved_msg, PreferencesSavedMsg)
+        assert isinstance(saved_msg, PreferencesSavedMsg)
+        self.assertFalse(saved_msg.show_splash_startup)
+        self.assertEqual(self.store.get_setting("show_splash_startup"), "0")
+
+        app_default, _ = app_default.update(saved_msg)
+        self.assertFalse(app_default.show_splash_startup)
+
+        # 3. Fresh EspressoMailApp reads show_splash_startup="0" and skips splash on startup
+        app_skipped = EspressoMailApp(store=self.store)
+        self.assertFalse(app_skipped.show_splash)
+
+    def test_account_settings_modal_mouse_interaction(self) -> None:
+        """Verify AccountSettingsModal supports clicking inputs, toggles, cycling rows, wheel, and buttons."""
+        from espressomail.ui.modals import AccountSettingsModal, ModalClosedMsg
+
+        populate_test_store(self.store)
+        app = EspressoMailApp(store=self.store, show_splash=False)
+        app.width = 120
+        app.height = 36
+        app, _ = app.update(KeyMsg("A"))
+        self.assertIsInstance(app.active_modal, AccountSettingsModal)
+        modal = app.active_modal
+        assert isinstance(modal, AccountSettingsModal)
+
+        # Render full app screen so last_pos_x / last_pos_y match place_overlay
+        _ = app.view()
+        base_x = modal.last_pos_x + 3
+        base_y = modal.last_pos_y + 2
+
+        # 1. Click on Email Address row (focus_idx == 3)
+        email_y = next(cy for cy, fidx in modal._content_y_map.items() if fidx == 3)
+        app, _ = app.update(MouseMsg(x=base_x + 18, y=base_y + email_y, button=MouseButton.LEFT, action=MouseAction.PRESS))
+        self.assertEqual(modal.focus_idx, 3)
+        self.assertTrue(modal.input_email.focused)
+        self.assertFalse(modal.input_password.focused)
+
+        # 2. Click on Signature TextArea row (focus_idx == 17)
+        sig_y = max(cy for cy, fidx in modal._content_y_map.items() if fidx == 17)
+        app, _ = app.update(MouseMsg(x=base_x + 5, y=base_y + sig_y, button=MouseButton.LEFT, action=MouseAction.PRESS))
+        self.assertEqual(modal.focus_idx, 17)
+        self.assertTrue(modal.input_signature.focused)
+
+        # 3. Click [Masked (Ctrl+R to reveal)] toggle on Password row (focus_idx == 5)
+        pwd_y = next(cy for cy, fidx in modal._content_y_map.items() if fidx == 5)
+        toggle_x = base_x + modal._pwd_toggle_x[5] + 2
+        self.assertFalse(modal.show_password)
+        app, _ = app.update(MouseMsg(x=toggle_x, y=base_y + pwd_y, button=MouseButton.LEFT, action=MouseAction.PRESS))
+        self.assertEqual(modal.focus_idx, 5)
+        self.assertTrue(modal.show_password)
+
+        # 4. Click IMAP Security row (focus_idx == 8) to cycle security
+        sec_y = next(cy for cy, fidx in modal._content_y_map.items() if fidx == 8)
+        initial_sec = modal.imap_security
+        app, _ = app.update(MouseMsg(x=base_x + modal._arrow_mid_x[8] + 4, y=base_y + sec_y, button=MouseButton.LEFT, action=MouseAction.PRESS))
+        self.assertEqual(modal.focus_idx, 8)
+        self.assertNotEqual(modal.imap_security, initial_sec)
+
+        # 5. Mouse wheel on Account selector row cycles active account
+        first_acc_id = modal.current_account.id if modal.current_account else ""
+        app, _ = app.update(MouseMsg(x=base_x + 10, y=base_y, button=MouseButton.WHEEL_DOWN, action=MouseAction.PRESS))
+        self.assertNotEqual(modal.current_account.id if modal.current_account else "", first_acc_id)
+
+        # 6. Click [Esc] Close footer button closes the modal cleanly
+        close_rect = next(r for r in modal._footer_btn_rects if r[3] == "close")
+        app, close_cmd = app.update(
+            MouseMsg(x=base_x + close_rect[1] + 1, y=base_y + close_rect[0], button=MouseButton.LEFT, action=MouseAction.PRESS)
+        )
+        self.assertIsNone(app.active_modal)
+
+    def test_entering_folder_selects_and_highlights_first_message(self) -> None:
+        """Verify entering a folder resets cursor to 0, renders distinct selection bg, and all themes have clear contrast."""
+        from espressomail.themes.engine import THEMES
+
+        populate_test_store(self.store)
+        app = EspressoMailApp(store=self.store, show_splash=False, initial_theme="blood")
+        app.desktop_notifications = False
+        app.refresh_data()
+
+        # 1. Start in Unified Inbox on second message (index 1, belonging to acc_oss INBOX)
+        app.focused_pane = "messages"
+        app.message_cursor = 1
+        app._on_message_selection_changed()
+
+        # Click acc_oss -> INBOX in folders pane (single-click keeps focused_pane == "folders")
+        target_idx = next(
+            i for i, r in enumerate(app.folder_rows) if r.account_id == "acc_oss" and r.folder_name == "INBOX"
+        )
+        app, _ = app.update(MouseMsg(x=5, y=2 + target_idx, button=MouseButton.LEFT, action=MouseAction.PRESS))
+        self.assertEqual(app.focused_pane, "folders")
+        self.assertEqual(app.active_account_id, "acc_oss")
+        self.assertEqual(app.active_folder, "INBOX")
+        self.assertEqual(app.message_cursor, 0)
+        self.assertIsNotNone(app.selected_message)
+        assert app.selected_message is not None
+        self.assertEqual(app.selected_message.id, app.message_rows[0].message.id)
+
+        # Verify first message row in message list uses the active accent_primary background (#DC1F3A -> 220,31,58)
+        pane_lines = app._render_message_list_pane(44, 16).split("\n")
+        self.assertIn("\x1b[48;2;220;31;58m", pane_lines[1])
+        self.assertIn("\x1b[48;2;220;31;58m", pane_lines[2])
+
+        # Double-clicking folder moves focus to messages while keeping the exact same selection color
+        app, _ = app.update(MouseMsg(x=5, y=2 + target_idx, button=MouseButton.LEFT, action=MouseAction.DOUBLE_CLICK))
+        self.assertEqual(app.focused_pane, "messages")
+        pane_lines_focused = app._render_message_list_pane(44, 16).split("\n")
+        self.assertIn("\x1b[48;2;220;31;58m", pane_lines_focused[1])
+        self.assertIn("\x1b[48;2;220;31;58m", pane_lines_focused[2])
+
+        # 2. All themes maintain clear RGB separation (>= 50) between bg_secondary and bg_highlight
+        def _rgb(h: str) -> tuple[int, int, int]:
+            c = h.lstrip("#")
+            return int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16)
+
+        for name, theme in THEMES.items():
+            diff = sum(abs(a - b) for a, b in zip(_rgb(theme.bg_secondary), _rgb(theme.bg_highlight)))
+            self.assertGreaterEqual(diff, 50, f"Low bg_highlight contrast in theme '{name}': {diff}")
+
 
 if __name__ == "__main__":
     unittest.main()

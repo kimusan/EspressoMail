@@ -167,6 +167,7 @@ class PreferencesSavedMsg(Msg):
     check_updates_startup: bool = True
     update_notice_mode: str = "toast"
     language: str = "en"
+    show_splash_startup: bool = True
 
 
 
@@ -1793,6 +1794,16 @@ class AccountSettingsModal(Model):
         # 12: Sieve Host, 13: Sieve Port, 14: CardDAV URL, 15: CardDAV User, 16: CardDAV Password
         # 17: Signature
         self.focus_idx = 5 if self.accounts else 0  # Default focus on Password field for quick password updates
+        self.last_app_w = 80
+        self.last_app_h = 24
+        self.last_modal_w = 78
+        self.last_modal_h = 28
+        self.last_pos_x = 1
+        self.last_pos_y = 0
+        self._content_y_map: dict[int, int] = {}
+        self._arrow_mid_x: dict[int, int] = {}
+        self._pwd_toggle_x: dict[int, int] = {}
+        self._footer_btn_rects: list[tuple[int, int, int, str]] = []
         self._load_selected_account()
         self._sync_focus()
 
@@ -1909,108 +1920,8 @@ class AccountSettingsModal(Model):
         )
         return updated, ""
 
-    def update(self, msg: Msg) -> tuple[AccountSettingsModal, Cmd | None]:
-        if isinstance(msg, KeyMsg):
-            k = str(msg.key)
-            if k == "esc":
-                return self, lambda: ModalClosedMsg(self.status_msg or "Closed account settings.")
-            if not self.accounts:
-                return self, lambda: ModalClosedMsg("No accounts configured.")
-
-            if k == "ctrl+r":
-                self.show_password = not self.show_password
-                mode = EchoMode.NORMAL if self.show_password else EchoMode.PASSWORD
-                self.input_password.echo_mode = mode
-                self.input_carddav_password.echo_mode = mode
-                return self, None
-
-            if k == "ctrl+d":
-                acc = self.current_account
-                if acc is not None:
-                    self.store.delete_account(acc.id)
-                    self.accounts = self.store.list_accounts()
-                    if not self.accounts:
-                        return self, lambda: ModalClosedMsg(f"Deleted account {acc.email}.")
-                    self.account_idx = self.account_idx % len(self.accounts)
-                    self._load_selected_account()
-                    self.status_msg = f"Deleted account {acc.email}."
-                    self.error_msg = ""
-                return self, None
-
-            if k == "ctrl+t":
-                updated, err = self._build_updated_account()
-                if updated is None:
-                    self.error_msg = err
-                    self.status_msg = ""
-                    return self, None
-                ok, summary = self.credential_validator(updated)
-                if ok:
-                    self.status_msg = summary
-                    self.error_msg = ""
-                else:
-                    self.error_msg = summary
-                    self.status_msg = ""
-                return self, None
-
-            if k == "ctrl+f":
-                updated, err = self._build_updated_account()
-                if updated is None:
-                    self.error_msg = err
-                    self.status_msg = ""
-                    return self, None
-                self.store.save_account(updated)
-                self.accounts = self.store.list_accounts()
-                return self, lambda: ModalClosedMsg(
-                    f"✔ Updated settings for {updated.email}. Synchronizing...",
-                    trigger_sync=True,
-                )
-
-            if k in ("ctrl+s", "ctrl+enter") or (k == "enter" and self.focus_idx != 17):
-                updated, err = self._build_updated_account()
-                if updated is None:
-                    self.error_msg = err
-                    self.status_msg = ""
-                    return self, None
-                ok, summary = self.credential_validator(updated)
-                if not ok:
-                    self.error_msg = f"{summary} (Press Ctrl+F to save without live server check)"
-                    self.status_msg = ""
-                    return self, None
-                self.store.save_account(updated)
-                self.accounts = self.store.list_accounts()
-                return self, lambda: ModalClosedMsg(
-                    f"✔ Verified and saved settings for {updated.email}. Synchronizing...",
-                    trigger_sync=True,
-                )
-
-            if k in ("tab", "down"):
-                self.focus_idx = (self.focus_idx + 1) % 18
-                self._sync_focus()
-                return self, None
-            if k in ("shift+tab", "up"):
-                self.focus_idx = (self.focus_idx - 1) % 18
-                self._sync_focus()
-                return self, None
-
-            if self.focus_idx == 0 and k in ("left", "right", "h", "l", " ", "space"):
-                delta = 1 if k in ("right", "l", " ", "space") else -1
-                self.account_idx = (self.account_idx + delta) % len(self.accounts)
-                self._load_selected_account()
-                self.error_msg = ""
-                self.status_msg = ""
-                return self, None
-
-            if self.focus_idx in (8, 11) and k in ("left", "right", "h", "l", " ", "space"):
-                delta = 1 if k in ("right", "l", " ", "space") else -1
-                if self.focus_idx == 8:
-                    cur = _MODAL_SECURITY_CYCLE.index(self.imap_security)
-                    self.imap_security = _MODAL_SECURITY_CYCLE[(cur + delta) % len(_MODAL_SECURITY_CYCLE)]
-                else:
-                    cur = _MODAL_SECURITY_CYCLE.index(self.smtp_security)
-                    self.smtp_security = _MODAL_SECURITY_CYCLE[(cur + delta) % len(_MODAL_SECURITY_CYCLE)]
-                return self, None
-
-        input_map = {
+    def _input_map(self) -> dict[int, Any]:
+        return {
             1: self.input_account_name,
             2: self.input_full_name,
             3: self.input_email,
@@ -2027,6 +1938,193 @@ class AccountSettingsModal(Model):
             16: self.input_carddav_password,
             17: self.input_signature,
         }
+
+    def _toggle_password_visibility(self) -> None:
+        self.show_password = not self.show_password
+        mode = EchoMode.NORMAL if self.show_password else EchoMode.PASSWORD
+        self.input_password.echo_mode = mode
+        self.input_carddav_password.echo_mode = mode
+
+    def _cycle_account(self, delta: int) -> None:
+        if not self.accounts:
+            return
+        self.account_idx = (self.account_idx + delta) % len(self.accounts)
+        self._load_selected_account()
+        self.error_msg = ""
+        self.status_msg = ""
+
+    def _cycle_security(self, focus_idx: int, delta: int) -> None:
+        if focus_idx == 8:
+            cur = _MODAL_SECURITY_CYCLE.index(self.imap_security)
+            self.imap_security = _MODAL_SECURITY_CYCLE[(cur + delta) % len(_MODAL_SECURITY_CYCLE)]
+        elif focus_idx == 11:
+            cur = _MODAL_SECURITY_CYCLE.index(self.smtp_security)
+            self.smtp_security = _MODAL_SECURITY_CYCLE[(cur + delta) % len(_MODAL_SECURITY_CYCLE)]
+
+    def _delete_current_account(self) -> tuple[AccountSettingsModal, Cmd | None]:
+        acc = self.current_account
+        if acc is not None:
+            self.store.delete_account(acc.id)
+            self.accounts = self.store.list_accounts()
+            if not self.accounts:
+                return self, lambda: ModalClosedMsg(f"Deleted account {acc.email}.")
+            self.account_idx = self.account_idx % len(self.accounts)
+            self._load_selected_account()
+            self.status_msg = f"Deleted account {acc.email}."
+            self.error_msg = ""
+        return self, None
+
+    def _test_auth(self) -> tuple[AccountSettingsModal, Cmd | None]:
+        updated, err = self._build_updated_account()
+        if updated is None:
+            self.error_msg = err
+            self.status_msg = ""
+            return self, None
+        ok, summary = self.credential_validator(updated)
+        if ok:
+            self.status_msg = summary
+            self.error_msg = ""
+        else:
+            self.error_msg = summary
+            self.status_msg = ""
+        return self, None
+
+    def _save_offline(self) -> tuple[AccountSettingsModal, Cmd | None]:
+        updated, err = self._build_updated_account()
+        if updated is None:
+            self.error_msg = err
+            self.status_msg = ""
+            return self, None
+        self.store.save_account(updated)
+        self.accounts = self.store.list_accounts()
+        return self, lambda: ModalClosedMsg(
+            f"✔ Updated settings for {updated.email}. Synchronizing...",
+            trigger_sync=True,
+        )
+
+    def _validate_and_save(self) -> tuple[AccountSettingsModal, Cmd | None]:
+        updated, err = self._build_updated_account()
+        if updated is None:
+            self.error_msg = err
+            self.status_msg = ""
+            return self, None
+        ok, summary = self.credential_validator(updated)
+        if not ok:
+            self.error_msg = f"{summary} (Press Ctrl+F to save without live server check)"
+            self.status_msg = ""
+            return self, None
+        self.store.save_account(updated)
+        self.accounts = self.store.list_accounts()
+        return self, lambda: ModalClosedMsg(
+            f"✔ Verified and saved settings for {updated.email}. Synchronizing...",
+            trigger_sync=True,
+        )
+
+    def update(self, msg: Msg) -> tuple[AccountSettingsModal, Cmd | None]:
+        if isinstance(msg, MouseMsg):
+            if not self.accounts:
+                return self, None
+            pos_x = getattr(self, "last_pos_x", 0)
+            pos_y = getattr(self, "last_pos_y", 0)
+            modal_w = getattr(self, "last_modal_w", 80)
+            modal_h = getattr(self, "last_modal_h", 28)
+            if not (pos_y <= msg.y < pos_y + modal_h and pos_x <= msg.x < pos_x + modal_w):
+                return self, None
+
+            content_x = msg.x - pos_x - 3  # 1 border + 2 left padding
+            content_y = msg.y - pos_y - 2  # 1 border + 1 top padding
+
+            if msg.button in (MouseButton.WHEEL_UP, MouseButton.WHEEL_DOWN):
+                delta = -1 if msg.button == MouseButton.WHEEL_UP else 1
+                hovered = self._content_y_map.get(content_y, self.focus_idx)
+                if hovered == 0:
+                    self._cycle_account(delta)
+                    return self, None
+                if hovered in (8, 11):
+                    self._cycle_security(hovered, delta)
+                    return self, None
+                if hovered == 17 and self.focus_idx == 17:
+                    _, cmd = self.input_signature.update(msg)
+                    return self, cmd
+                self.focus_idx = (self.focus_idx + delta) % 18
+                self._sync_focus()
+                return self, None
+
+            if msg.action == MouseAction.PRESS and msg.button == MouseButton.LEFT:
+                # Footer action clicks
+                for sy, sx, ex, act_id in self._footer_btn_rects:
+                    if content_y == sy and sx <= content_x < ex:
+                        if act_id == "save_verify":
+                            return self._validate_and_save()
+                        if act_id == "test_auth":
+                            return self._test_auth()
+                        if act_id == "save_offline":
+                            return self._save_offline()
+                        if act_id == "delete":
+                            return self._delete_current_account()
+                        if act_id == "close":
+                            return self, lambda: ModalClosedMsg(self.status_msg or "Closed account settings.")
+
+                # Field / selector row clicks
+                if content_y in self._content_y_map:
+                    target_focus = self._content_y_map[content_y]
+                    self.focus_idx = target_focus
+                    self._sync_focus()
+                    if target_focus == 0:
+                        mid_x = self._arrow_mid_x.get(0, 20)
+                        self._cycle_account(-1 if content_x < mid_x else 1)
+                    elif target_focus in (8, 11):
+                        mid_x = self._arrow_mid_x.get(target_focus, 22)
+                        self._cycle_security(target_focus, -1 if content_x < mid_x else 1)
+                    elif target_focus in (5, 16) and content_x >= self._pwd_toggle_x.get(target_focus, 9999):
+                        self._toggle_password_visibility()
+                    return self, None
+
+            return self, None
+
+        if isinstance(msg, KeyMsg):
+            k = str(msg.key)
+            if k == "esc":
+                return self, lambda: ModalClosedMsg(self.status_msg or "Closed account settings.")
+            if not self.accounts:
+                return self, lambda: ModalClosedMsg("No accounts configured.")
+
+            if k == "ctrl+r":
+                self._toggle_password_visibility()
+                return self, None
+
+            if k == "ctrl+d":
+                return self._delete_current_account()
+
+            if k == "ctrl+t":
+                return self._test_auth()
+
+            if k == "ctrl+f":
+                return self._save_offline()
+
+            if k in ("ctrl+s", "ctrl+enter") or (k == "enter" and self.focus_idx != 17):
+                return self._validate_and_save()
+
+            if k in ("tab", "down"):
+                self.focus_idx = (self.focus_idx + 1) % 18
+                self._sync_focus()
+                return self, None
+            if k in ("shift+tab", "up"):
+                self.focus_idx = (self.focus_idx - 1) % 18
+                self._sync_focus()
+                return self, None
+
+            if self.focus_idx == 0 and k in ("left", "right", "h", "l", " ", "space"):
+                delta = 1 if k in ("right", "l", " ", "space") else -1
+                self._cycle_account(delta)
+                return self, None
+
+            if self.focus_idx in (8, 11) and k in ("left", "right", "h", "l", " ", "space"):
+                delta = 1 if k in ("right", "l", " ", "space") else -1
+                self._cycle_security(self.focus_idx, delta)
+                return self, None
+
+        input_map = self._input_map()
         if self.focus_idx in input_map:
             target = input_map[self.focus_idx]
             _, cmd = target.update(msg)
@@ -2034,23 +2132,31 @@ class AccountSettingsModal(Model):
 
         return self, None
 
-    def view(self, width: int = 80) -> str:
+    def view(self, width: int = 80, height: int = 24) -> str:
+        self.last_app_w = width
+        self.last_app_h = height
         modal_w = min(84, max(58, width - 6))
+        inner_content_w = max(18, modal_w - 6)
         acc = self.current_account
         if acc is None:
-            return self.theme.modal_style(modal_w, f"⚙️ {tr('Account Settings & Credentials')}").render(
+            rendered = self.theme.modal_style(modal_w, f"⚙️ {tr('Account Settings & Credentials')}").render(
                 tr("No accounts configured. Press Esc to close or O to add an account.")
             )
+            modal_lines = rendered.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+            self.last_modal_h = len(modal_lines)
+            self.last_modal_w = max((string_width(l) for l in modal_lines), default=modal_w)
+            self.last_pos_x = max(0, (width - self.last_modal_w) // 2)
+            self.last_pos_y = max(0, (height - self.last_modal_h) // 2)
+            return rendered
 
         sel_style = (
             Style().bold(True).foreground(self.theme.accent_primary)
             if self.focus_idx == 0
             else Style().bold(True).foreground(self.theme.accent_secondary)
         )
-        acc_selector = (
-            f"{tr('Account')} ({self.account_idx + 1}/{len(self.accounts)}): "
-            f"◀ {sel_style.render(f'{acc.name} <{acc.email}>')} ▶"
-        )
+        acc_prefix = f"{tr('Account')} ({self.account_idx + 1}/{len(self.accounts)}): "
+        acc_value = f"◀ {sel_style.render(f'{acc.name} <{acc.email}>')} ▶"
+        acc_selector = f"{acc_prefix}{acc_value}"
 
         imap_sec_style = (
             Style().bold(True).foreground(self.theme.accent_primary)
@@ -2062,51 +2168,114 @@ class AccountSettingsModal(Model):
             if self.focus_idx == 11
             else Style().foreground(self.theme.fg_primary)
         )
+        imap_prefix = f"{tr('IMAP Security:')} "
+        smtp_prefix = f"{tr('SMTP Security:')} "
+        imap_val = f"◀ {imap_sec_style.render(self.imap_security.value.upper())} ▶"
+        smtp_val = f"◀ {smtp_sec_style.render(self.smtp_security.value.upper())} ▶"
         pwd_mode = tr("Plaintext (Ctrl+R to mask)") if self.show_password else tr("Masked (Ctrl+R to reveal)")
 
-        rows = [
-            acc_selector,
-            "",
-            self.input_account_name.view(),
-            self.input_full_name.view(),
-            self.input_email.view(),
-            self.input_username.view(),
-            f"{self.input_password.view()}   {Style().foreground(self.theme.fg_muted).render(f'[{pwd_mode}]')}",
-            self.input_imap_host.view(),
-            self.input_imap_port.view(),
-            f"{tr('IMAP Security:')} ◀ {imap_sec_style.render(self.imap_security.value.upper())} ▶",
-            self.input_smtp_host.view(),
-            self.input_smtp_port.view(),
-            f"{tr('SMTP Security:')} ◀ {smtp_sec_style.render(self.smtp_security.value.upper())} ▶",
-            self.input_sieve_host.view(),
-            self.input_sieve_port.view(),
-            self.input_carddav_url.view(),
-            self.input_carddav_username.view(),
-            f"{self.input_carddav_password.view()}   {Style().foreground(self.theme.fg_muted).render(f'[{pwd_mode}]')}",
-            "",
+        pwd_rendered = self.input_password.view()
+        carddav_pwd_rendered = self.input_carddav_password.view()
+
+        self._content_y_map = {}
+        self._arrow_mid_x = {
+            0: string_width(acc_prefix) + (string_width(acc_value) // 2),
+            8: string_width(imap_prefix) + (string_width(imap_val) // 2),
+            11: string_width(smtp_prefix) + (string_width(smtp_val) // 2),
+        }
+        self._pwd_toggle_x = {
+            5: string_width(pwd_rendered) + 3,
+            16: string_width(carddav_pwd_rendered) + 3,
+        }
+        self._footer_btn_rects = []
+
+        rows: list[str] = []
+        cur_y = 0
+
+        def _append_row(text: str, focus_target: int | None = None) -> int:
+            nonlocal cur_y
+            start_y = cur_y
+            line_cnt = len(text.replace("\r\n", "\n").split("\n"))
+            rows.append(text)
+            if focus_target is not None:
+                for off in range(line_cnt):
+                    self._content_y_map[start_y + off] = focus_target
+            cur_y += line_cnt
+            return start_y
+
+        _append_row(acc_selector, 0)
+        _append_row("")
+        _append_row(self.input_account_name.view(), 1)
+        _append_row(self.input_full_name.view(), 2)
+        _append_row(self.input_email.view(), 3)
+        _append_row(self.input_username.view(), 4)
+        _append_row(f"{pwd_rendered}   {Style().foreground(self.theme.fg_muted).render(f'[{pwd_mode}]')}", 5)
+        _append_row(self.input_imap_host.view(), 6)
+        _append_row(self.input_imap_port.view(), 7)
+        _append_row(f"{imap_prefix}{imap_val}", 8)
+        _append_row(self.input_smtp_host.view(), 9)
+        _append_row(self.input_smtp_port.view(), 10)
+        _append_row(f"{smtp_prefix}{smtp_val}", 11)
+        _append_row(self.input_sieve_host.view(), 12)
+        _append_row(self.input_sieve_port.view(), 13)
+        _append_row(self.input_carddav_url.view(), 14)
+        _append_row(self.input_carddav_username.view(), 15)
+        _append_row(f"{carddav_pwd_rendered}   {Style().foreground(self.theme.fg_muted).render(f'[{pwd_mode}]')}", 16)
+        _append_row("")
+        _append_row(
             Style().bold(True).foreground(
                 self.theme.accent_primary if self.focus_idx == 17 else self.theme.accent_secondary
             ).render(tr("Email Signature (appended to messages):")),
-            self.input_signature.view(),
-        ]
+            17,
+        )
+        _append_row(self.input_signature.view(), 17)
 
         if self.error_msg:
-            rows.append(Style().bold(True).foreground(self.theme.pgp_error_fg).render(f"⚠ {tr(self.error_msg)}"))
+            _append_row(Style().bold(True).foreground(self.theme.pgp_error_fg).render(f"⚠ {tr(self.error_msg)}"))
         if self.status_msg:
-            rows.append(Style().bold(True).foreground(self.theme.pgp_verified_fg).render(f"✔ {tr(self.status_msg)}"))
+            _append_row(Style().bold(True).foreground(self.theme.pgp_verified_fg).render(f"✔ {tr(self.status_msg)}"))
 
-        rows.append("")
-        rows.append(
-            Style()
-            .foreground(self.theme.fg_muted)
-            .render(
-                tr("[Enter/Ctrl+S] Validate & Save  [Ctrl+T] Test Auth  [Ctrl+F] Save Offline  [Ctrl+D] Delete  [Esc] Close")
-            )
+        _append_row("")
+        footer_str = tr(
+            "[Enter/Ctrl+S] Validate & Save  [Ctrl+T] Test Auth  [Ctrl+F] Save Offline  [Ctrl+D] Delete  [Esc] Close"
         )
+        action_ids = ("save_verify", "test_auth", "save_offline", "delete", "close")
+        parts = footer_str.split("  ")
+        if len(parts) == len(action_ids):
+            cur_line_parts: list[str] = []
+            cur_line_w = 0
+            pending_rects: list[tuple[int, int, str]] = []
+            for part_txt, act_id in zip(parts, action_ids):
+                pw = string_width(part_txt)
+                sep_w = 2 if cur_line_parts else 0
+                if cur_line_parts and cur_line_w + sep_w + pw > inner_content_w:
+                    row_y = _append_row(Style().foreground(self.theme.fg_muted).render("  ".join(cur_line_parts)))
+                    for sx, ex, aid in pending_rects:
+                        self._footer_btn_rects.append((row_y, sx, ex, aid))
+                    cur_line_parts = [part_txt]
+                    cur_line_w = pw
+                    pending_rects = [(0, pw, act_id)]
+                else:
+                    sx = cur_line_w + sep_w
+                    cur_line_parts.append(part_txt)
+                    cur_line_w = sx + pw
+                    pending_rects.append((sx, sx + pw, act_id))
+            if cur_line_parts:
+                row_y = _append_row(Style().foreground(self.theme.fg_muted).render("  ".join(cur_line_parts)))
+                for sx, ex, aid in pending_rects:
+                    self._footer_btn_rects.append((row_y, sx, ex, aid))
+        else:
+            _append_row(Style().foreground(self.theme.fg_muted).render(footer_str))
 
-        return self.theme.modal_style(modal_w, f"⚙️ {tr('Account Settings & Credentials')}").render(
-            join_vertical(Align.LEFT, *rows)
+        rendered = self.theme.modal_style(modal_w, f"⚙️ {tr('Account Settings & Credentials')}").render(
+            "\n".join(rows)
         )
+        modal_lines = rendered.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        self.last_modal_h = len(modal_lines)
+        self.last_modal_w = max((string_width(l) for l in modal_lines), default=modal_w)
+        self.last_pos_x = max(0, (width - self.last_modal_w) // 2)
+        self.last_pos_y = max(0, (height - self.last_modal_h) // 2)
+        return rendered
 
 
 # ---------------------------------------------------------------------------
@@ -2590,6 +2759,9 @@ class PreferencesModal(Model):
         self.check_updates_startup: bool = (
             self.store.get_setting("check_updates_startup", "1") == "1"
         )
+        self.show_splash_startup: bool = (
+            self.store.get_setting("show_splash_startup", "1") == "1"
+        )
         cur_unm = self.store.get_setting("update_notice_mode", "toast")
         self.update_notice_mode_idx: int = (
             self.UPDATE_NOTICE_MODES.index(cur_unm)
@@ -2822,6 +2994,8 @@ class PreferencesModal(Model):
                 self.check_updates_startup = not self.check_updates_startup
             elif row_idx == 5:
                 self.update_notice_mode_idx = (self.update_notice_mode_idx + delta) % len(self.UPDATE_NOTICE_MODES)
+            elif row_idx == 6:
+                self.show_splash_startup = not self.show_splash_startup
 
         elif self.active_tab == 4:
             if row_idx == 1:
@@ -3030,7 +3204,7 @@ class PreferencesModal(Model):
                 return self, None
 
             plugin_schema_len = len(self._current_plugin_schema_items())
-            tab_max = {0: 7, 1: 4, 2: 4, 3: 5, 4: max(2, 2 + plugin_schema_len)}.get(self.active_tab, 4)
+            tab_max = {0: 7, 1: 4, 2: 4, 3: 6, 4: max(2, 2 + plugin_schema_len)}.get(self.active_tab, 4)
 
             if k in ("tab", "down"):
                 if self.focus_idx == 0:
@@ -3136,6 +3310,7 @@ class PreferencesModal(Model):
         self.store.set_setting("external_editor", ext_ed_val)
         self.store.set_setting("icon_mode", icon_mode_val)
         self.store.set_setting("check_updates_startup", "1" if self.check_updates_startup else "0")
+        self.store.set_setting("show_splash_startup", "1" if self.show_splash_startup else "0")
         unm_val = self.UPDATE_NOTICE_MODES[self.update_notice_mode_idx]
         self.store.set_setting("update_notice_mode", unm_val)
         self.store.set_setting("language", lang_val)
@@ -3184,6 +3359,7 @@ class PreferencesModal(Model):
             check_updates_startup=self.check_updates_startup,
             update_notice_mode=unm_val,
             language=lang_val,
+            show_splash_startup=self.show_splash_startup,
         )
 
     def view(self, width: int = 80, height: int = 24) -> str:
@@ -3366,7 +3542,9 @@ class PreferencesModal(Model):
             unm_label = tr(self.UPDATE_NOTICE_LABELS.get(self.UPDATE_NOTICE_MODES[self.update_notice_mode_idx], "Toast"))
             rows.append(f"{tr('Update Notice Mode:'):<22} ◀ {_opt_style(5, unm_label)} ▶")
 
-            rows.append("")
+            splash_val = tr("[x] Enabled (On Startup)") if self.show_splash_startup else tr("[ ] Disabled")
+            rows.append(f"{tr('Startup Splash Screen:'):<22} {_opt_style(6, splash_val)}")
+
             rows.append("")
             rows.append(
                 Style()
