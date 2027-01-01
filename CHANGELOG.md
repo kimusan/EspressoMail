@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2027-01-01
+
+
+> Release v0.5.0: New Year's Overdrive — Warp-Speed IMAP, Animated Spinners & Blood Palette
+
+New Year's Eve was yesterday, the confetti has settled, and **v0.5.0** kicks off 2027 by throwing away last year's TCP handshakes and giving EspressoMail a fresh double-shot of speed and polish. 🥂⚡☕
+
+### New Year's Highlights & New Features
+- **Warp-Speed IMAP Sync Pipeline**: Stopped opening a brand-new TLS + `LOGIN` connection for every single folder on every tick. Sync queues now pool one authenticated connection per account, compress contiguous UID lists into compact IMAP ranges (`1:25,42`), fetch sequence windows instead of scanning massive mailboxes with `UID SEARCH ALL`, reuse `SELECT` metadata (`EXISTS`, `UIDNEXT`, `HIGHESTMODSEQ`), and fast-exit unchanged or empty folders.
+- **New `Blood` & `Hemo` Themes (`kimusan/blood-theme`)**: Ring in the new year in style with **Blood** / **Blood Light** (warm ink-black & bone parchment with printed crimson) and **Hemo** / **Hemo Light** (midnight plum with sakura pink & lavender accents), alongside boosted `bg_highlight` contrast across themes.
+- **Live Animated Sync Spinner & Rock-Steady Footer**: Replaced the static `⟳` glyph with an animated Braille spinner (`DOTS`), anchored footer keyboard shortcuts at a steady centered column so folder paths stop pushing shortcuts left and right, shortened long nested sync paths cleanly (keeping the leaf folder visible), and dropped the redundant active pane pill since pane borders already show focus.
+- **Mouse-Friendly Account Settings**: Added full mouse support to `AccountSettingsModal`—click directly into any input field, toggle masked/plaintext passwords, cycle account or TLS security selectors, scroll with the wheel, or click footer actions (`Validate & Save`, `Test Auth`, `Save Offline`, `Delete`, `Close`).
+- **Cleaner Startup & Simplified Preferences**: Moved startup splash control into **Preferences → Keys & System** (`Startup Splash Screen`, removing the splash entry from `Help`), shortened *Preferences & Configuration* to **Preferences** across all 4 locales (`EN` / `DA` / `DE` / `ES`), and kept newly opened folders consistently highlighting their first message.
+
+### Fixes & Cryptographic Polish
+- **Kitty Graphics Escape-Leak Fix**: Enforced quiet mode (`q=2`) on Kitty image commands and stripped leaked APC/OSC/DCS terminal responses so rendering inline images never misfires modals.
+- **Cleaner PGP / S/MIME & DMARC Ergonomics**: Stopped tagging plain `S/MIME` messages as broken OpenPGP (cleaning legacy false-positive DB rows automatically), remapped OpenPGP Keyring Manager to `Ctrl+G` (freeing `G` for jump-to-bottom), added inline `v` verify / `x` decrypt actions in the reader pane, and made `Ctrl+D` in the DMARC Inspector toggle inline auth banner visibility.
 ## [0.4.0] - 2026-11-10
 
 
@@ -127,7 +144,8 @@ A massive shoutout to the Espresso TUI framework (espressoTUI) and The Elm Archi
 - Modals and Dialogs: Full-screen and modal overlays for Compose, Preferences, Account Setup & Editing, Attachment Downloader, and Exit Confirmation.
 - Packaging and CI/CD: Standalone single-binary executables (Linux x86_64 and Windows x86_64.exe), native Linux packages (Debian .deb, RPM, Arch Linux), PyPI publication, and automated release management.
 
-[Unreleased]: https://github.com/kimusan/EspressoMail/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/kimusan/EspressoMail/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/kimusan/EspressoMail/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/kimusan/EspressoMail/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/kimusan/EspressoMail/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/kimusan/EspressoMail/compare/v0.1.1...v0.2.0
